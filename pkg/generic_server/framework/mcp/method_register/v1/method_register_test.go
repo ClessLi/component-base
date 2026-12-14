@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -71,6 +72,103 @@ func TestGenerateMethodRegisters(t *testing.T) {
 		}
 		if len(res.Tools) != 1 || res.Tools[0].Name != "noop" {
 			t.Fatalf("expected the mounted `noop` tool, got %+v", res.Tools)
+		}
+	})
+}
+
+func TestWithMetadata(t *testing.T) {
+	base := MethodRegistration{Name: "tool", Kind: KindTool}
+	decorated := base.WithMetadata(MethodMetadata{
+		Disabled:   true,
+		Group:      "admin",
+		Labels:     map[string]string{"tier": "internal"},
+		Visibility: "admin",
+	})
+
+	if base.Metadata.Disabled || base.Metadata.Group != "" || base.Metadata.Labels != nil || base.Metadata.Visibility != "" {
+		t.Fatalf("WithMetadata must not mutate the receiver, got %+v", base.Metadata)
+	}
+	if !decorated.Metadata.Disabled || decorated.Metadata.Group != "admin" ||
+		decorated.Metadata.Visibility != "admin" || decorated.Metadata.Labels["tier"] != "internal" {
+		t.Fatalf("unexpected metadata: %+v", decorated.Metadata)
+	}
+	if decorated.Name != "tool" || decorated.Kind != KindTool {
+		t.Fatalf("expected the declaration identity to be preserved, got %+v", decorated)
+	}
+}
+
+// TestApplyFilters covers the declarative pruning path (C9): disabled, group,
+// label and visibility selectors, nil filter tolerance and order preservation.
+func TestApplyFilters(t *testing.T) {
+	newRegistrations := func() []MethodRegistration {
+		return []MethodRegistration{
+			NewToolRegistration("read-one", &mcp.Tool{Name: "read-one"}, noopToolHandler).
+				WithMetadata(MethodMetadata{
+					Group:      "read",
+					Visibility: "read",
+					Labels:     map[string]string{"tier": "public"},
+				}),
+			NewToolRegistration("write-one", &mcp.Tool{Name: "write-one"}, noopToolHandler).
+				WithMetadata(MethodMetadata{Group: "write", Visibility: "write"}),
+			NewToolRegistration("legacy", &mcp.Tool{Name: "legacy"}, noopToolHandler).
+				WithMetadata(MethodMetadata{Disabled: true}),
+		}
+	}
+	names := func(registrations []MethodRegistration) []string {
+		result := make([]string, 0, len(registrations))
+		for _, registration := range registrations {
+			result = append(result, registration.Name)
+		}
+		return result
+	}
+
+	t.Run("empty filter list keeps every declaration", func(t *testing.T) {
+		got := ApplyFilters(newRegistrations())
+		if want := []string{"read-one", "write-one", "legacy"}; !slices.Equal(names(got), want) {
+			t.Fatalf("expected %v, got %v", want, names(got))
+		}
+	})
+
+	t.Run("nil filters are ignored", func(t *testing.T) {
+		got := ApplyFilters(newRegistrations(), nil)
+		if want := []string{"read-one", "write-one", "legacy"}; !slices.Equal(names(got), want) {
+			t.Fatalf("expected %v, got %v", want, names(got))
+		}
+	})
+
+	t.Run("disabled declarations are pruned", func(t *testing.T) {
+		got := ApplyFilters(newRegistrations(), func(r MethodRegistration) bool {
+			return !r.Metadata.Disabled
+		})
+		if want := []string{"read-one", "write-one"}; !slices.Equal(names(got), want) {
+			t.Fatalf("expected %v, got %v", want, names(got))
+		}
+	})
+
+	t.Run("filters compose in order and keep the declaration order", func(t *testing.T) {
+		got := ApplyFilters(newRegistrations(),
+			func(r MethodRegistration) bool { return !r.Metadata.Disabled },
+			func(r MethodRegistration) bool { return r.Metadata.Group != "write" },
+			func(r MethodRegistration) bool { return r.Metadata.Visibility == "read" },
+		)
+		if want := []string{"read-one"}; !slices.Equal(names(got), want) {
+			t.Fatalf("expected %v, got %v", want, names(got))
+		}
+	})
+
+	t.Run("label selectors prune", func(t *testing.T) {
+		got := ApplyFilters(newRegistrations(), func(r MethodRegistration) bool {
+			return r.Metadata.Labels["tier"] == "public"
+		})
+		if want := []string{"read-one"}; !slices.Equal(names(got), want) {
+			t.Fatalf("expected %v, got %v", want, names(got))
+		}
+	})
+
+	t.Run("all declarations can be pruned", func(t *testing.T) {
+		got := ApplyFilters(newRegistrations(), func(MethodRegistration) bool { return false })
+		if len(got) != 0 {
+			t.Fatalf("expected no declarations, got %v", names(got))
 		}
 	})
 }
