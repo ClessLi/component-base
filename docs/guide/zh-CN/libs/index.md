@@ -32,7 +32,7 @@
 |----------------|---------------------------------------------------------------|-----------------------------------------------------------------------------------------|----------------------------------------------------------------------|
 | framework/http | HTTP 五层框架：泛型 Endpoint/Middleware/Decoder/Encoder/Handler（gin） | `pkg/generic_server/framework/http/{endpoint,middleware,transport}/v1`                  | [generic_server_framework_http.md](generic_server_framework_http.md) |
 | framework/grpc | gRPC 五层框架：一元/服务端流式 handler、服务注册与健康状态编排                        | `pkg/generic_server/framework/grpc/{endpoint,middleware,service_register,transport}/v1` | [generic_server_framework_grpc.md](generic_server_framework_grpc.md) |
-| framework/mcp  | MCP 五层框架：官方 go-sdk 适配 tool/resource/prompt handler、方法注册编排            | `pkg/generic_server/framework/mcp/{endpoint,middleware,method_register,transport}/v1`   | [generic_server_framework_mcp.md](generic_server_framework_mcp.md)   |
+| framework/mcp  | MCP 五层框架：官方 go-sdk 适配 tool/resource/prompt handler、方法注册编排与控制流扩展        | `pkg/generic_server/framework/mcp/{control,endpoint,middleware,method_register,transport}/v1`   | [generic_server_framework_mcp.md](generic_server_framework_mcp.md)   |
 | server         | 通用服务端生命周期：BizHooks、状态机、RA 注册、健康探测、优雅停机                        | `pkg/generic_server/server`（含 options、logger）                                           | [generic_server_server.md](generic_server_server.md)                 |
 
 ### 客户端 SDK（client-sdk）

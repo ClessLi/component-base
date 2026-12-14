@@ -3,8 +3,9 @@
 ## 库定位与适用场景
 
 `pkg/generic_server/framework/mcp` 提供 MCP（Model Context Protocol）服务端的
-四个分层契约包：`endpoint/v1`（端点）、`middleware/v1`（服务中间件）、
-`method_register/v1`（方法注册声明）、`transport/v1`（SDK 方法处理器适配）。
+五个框架包：`endpoint/v1`（端点）、`middleware/v1`（服务中间件）、
+`method_register/v1`（方法注册声明）、`transport/v1`（SDK 方法处理器适配）、
+`control/v1`（控制流托管）。
 设计参考 go-kit，用泛型固定「Wire 类型 ↔ 领域类型」的转换链路；协议面
 （JSON-RPC 2.0、initialize 握手、能力协商、会话、Streamable HTTP 传输）
 全部委托官方 SDK `github.com/modelcontextprotocol/go-sdk/mcp`（v1.0.0）。
@@ -31,6 +32,7 @@ import (
 epv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/endpoint/v1"
 mwv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/middleware/v1"
 mcpregisterv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/method_register/v1"
+mcpcontrolv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/control/v1"
 transportv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/transport/v1"
 "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -118,12 +120,13 @@ SDK-free。
 |------|------|
 | `type Decoder[WireReq, DomainReq any] func(ctx context.Context, r WireReq) (DomainReq, error)` | Wire 请求 → 领域请求 |
 | `type Encoder[DomainResp, WireResp any] func(ctx context.Context, r DomainResp) (WireResp, error)` | 领域响应 → Wire 响应 |
-| `func NewToolHandler[WireReq, DomainReq, DomainResp, WireResp any](ep epv1.Endpoint[DomainReq, DomainResp], decoder Decoder[WireReq, DomainReq], encoder Encoder[DomainResp, WireResp]) mcp.ToolHandlerFor[WireReq, WireResp]` | tools/call 适配器；返回 nil CallToolResult 让 SDK 填充内容 |
+| `func NewToolHandler[WireReq, DomainReq, DomainResp, WireResp any](ep epv1.Endpoint[DomainReq, DomainResp], decoder Decoder[WireReq, DomainReq], encoder Encoder[DomainResp, WireResp]) mcp.ToolHandlerFor[WireReq, WireResp]` | tools/call 适配器；返回 nil CallToolResult 让 SDK 填充内容；管线错误额外经 `control.EncodeToolError` 交给控制流中间件（未配置编码器时 no-op） |
 | `func NewResourceHandler[DomainReq, DomainResp any](ep epv1.Endpoint[DomainReq, DomainResp], decoder Decoder[*mcp.ReadResourceRequest, DomainReq], encoder Encoder[DomainResp, *mcp.ReadResourceResult]) mcp.ResourceHandler` | resources/read 适配器 |
 | `func NewPromptHandler[DomainReq, DomainResp any](ep epv1.Endpoint[DomainReq, DomainResp], decoder Decoder[*mcp.GetPromptRequest, DomainReq], encoder Encoder[DomainResp, *mcp.GetPromptResult]) mcp.PromptHandler` | prompts/get 适配器 |
 
 三个适配器管线各段出错均 `errors.Wrap` 后返回（tool 侧成为工具错误，
-resource/prompt 侧成为协议错误）；tool 管线出错时返回零值 WireResp。
+resource/prompt 侧成为协议错误）；tool 管线出错时返回零值 WireResp。tool 侧
+错误帧可由服务端级 `ToolErrorEncoder` 替换（见下文控制流托管扩展）。
 
 ### method_register/v1/method_register.go
 
@@ -131,7 +134,10 @@ resource/prompt 侧成为协议错误）；tool 管线出错时返回零值 Wire
 |------|------|
 | `type CapabilityKind int`（`KindTool` / `KindResource` / `KindPrompt`） | 能力类别标记 |
 | `type MethodRegister func(server *mcp.Server)` | 底层注册契约，由 generic server 消费，业务不应手工构造 |
-| `type MethodRegistration struct { Name string; Kind CapabilityKind; Register func(server *mcp.Server) }` | 业务声明：方法名（tool 名 / resource URI / prompt 名）+ 仅挂载实现的注册函数 |
+| `type MethodRegistration struct { Name string; Kind CapabilityKind; Metadata MethodMetadata; Register func(server *mcp.Server) }` | 业务声明：方法名（tool 名 / resource URI / prompt 名）+ 声明式元数据 + 仅挂载实现的注册函数 |
+| `type MethodMetadata struct { Disabled bool; Group string; Labels map[string]string; Visibility string }` | 声明式注册期属性：Disabled 仅为标记，框架不隐式裁剪（需配置过滤器，如 `func(r MethodRegistration) bool { return !r.Metadata.Disabled }`）；Group/Labels/Visibility 为开放取值，供过滤器使用 |
+| `func (r MethodRegistration) WithMetadata(metadata MethodMetadata) MethodRegistration` | 返回携带元数据的副本，不改动原声明 |
+| `type MethodFilter func(MethodRegistration) bool`（true=保留）/ `func ApplyFilters(registrations []MethodRegistration, filters ...MethodFilter) []MethodRegistration` | 声明式裁剪：按序应用（首个拒绝即裁剪），忽略 nil 过滤器，空列表原样保留，存活声明保持相对顺序 |
 | `func NewToolRegistration[In, Out any](name string, tool *mcp.Tool, handler mcp.ToolHandlerFor[In, Out]) MethodRegistration` | 由工具定义与类型化处理器构造声明（内部 `mcp.AddTool`） |
 | `func NewResourceRegistration(name string, resource *mcp.Resource, handler mcp.ResourceHandler) MethodRegistration` | 资源声明，name 为资源 URI |
 | `func NewPromptRegistration(name string, prompt *mcp.Prompt, handler mcp.PromptHandler) MethodRegistration` | prompt 声明 |
@@ -139,16 +145,111 @@ resource/prompt 侧成为协议错误）；tool 管线出错时返回零值 Wire
 
 能力声明（tools/resources/prompts capabilities）由 SDK 依已挂载方法集自动
 聚合（SDK 行为，源码与端到端测试已核实），注册函数不得触碰 capabilities
-或会话。
+或会话。被 `ApplyFilters` 裁掉的方法不会挂载：`tools/list` 不可见，
+`tools/call` 由 SDK 返回协议错误（工具未知），错误不落入业务 handler。
+
+## 控制流托管扩展（control/v1）
+
+`control/v1` 承载跨切面的请求/响应装配，业务侧零 handler 拦截、零 handler
+包装。四类扩展点以**单个** SDK receiving middleware 挂载
+（`mcp.Server.AddReceivingMiddleware`），仅拦截 `tools/call` 与 `initialize`，
+其余方法原样透传。
+
+| 签名 | 说明 |
+|------|------|
+| `type RequestCtxEnricher func(ctx context.Context, req *mcp.CallToolRequest) (context.Context, error)` | A1：调用前按注册顺序增强 ctx，任一失败即短路 |
+| `type ToolErrorEncoder func(ctx context.Context, req *mcp.CallToolRequest, err error) *mcp.CallToolResult` | A2：渲染管线错误帧；返回 nil 回退 SDK 默认帧 |
+| `type ResultMetaEnhancer func(ctx context.Context, req *mcp.CallToolRequest, res *mcp.CallToolResult) *mcp.CallToolResult` | A3：成功结果附加 `_meta`，仅对 `IsError=false` 生效 |
+| `type Config struct { RequestCtxEnrichers []RequestCtxEnricher; ToolErrorEncoder ToolErrorEncoder; ResultMetaEnhancers []ResultMetaEnhancer; ProtocolVersions []string }` / `func (c *Config) Empty() bool` | 单个服务器的扩展配置；零值即 `Empty()`，不挂载中间件 |
+| `func NewReceivingMiddleware(config *Config) mcp.Middleware` | 构建控制流中间件 |
+| `func EncodeToolError(ctx context.Context, req *mcp.CallToolRequest, err error)` | A2 挂载点，由 transport 适配器调用；无中间件状态/无编码器时 no-op |
+
+### tools/call 执行顺序
+
+1. middleware 建立每请求状态（含 A2 结果暂存槽）并注入 ctx；
+2. 按注册顺序执行 A1 enricher，返回的 ctx 依次传递；任一返回 error 即短路，
+   SDK 将其转为 JSON-RPC 协议错误（不进入 A2 编码器）；
+3. 调用处理器链（transport 适配器 → endpoint → 服务 → 存储）；
+4. 处理器返回后：暂存槽有 A2 结果则用它替换 SDK 默认错误帧；否则对成功
+   `*mcp.CallToolResult` 按顺序执行 A3；
+5. `Content`/`StructuredContent` 不被框架改写：A2 帧完全由编码器决定，
+   A3 只合并 `_meta`。
+
+### A2 实现机制
+
+typed tool handler 返回普通 error 时，SDK 会构造
+`CallToolResult{IsError:true, Content:[text]}` 且没有注册钩子；若 handler 直接
+返回自定义结果，SDK 会用自身错误帧覆盖或用零值 Out 填充
+`structuredContent`。因此 `transport/v1.NewToolHandler` 在 decode/endpoint/
+encode 三条错误路径上调用 `EncodeToolError`，把编码结果写入 middleware 注入
+的暂存槽，再由 middleware 在处理器链返回后替换默认帧：既保留
+`IsError`/`Content`/`Meta` 语义，又避免 `structuredContent` 污染。未注册编码器
+时为 no-op，输出与旧版本字节级一致。
+
+### A3 `_meta` 合并规则
+
+- enhancer 返回同一实例：原地修改直接生效（推荐写法）；
+- 返回新实例：仅合并其 `Meta`，`Content`/`StructuredContent` 永不替换；
+- 返回 nil：保留上一结果；
+- 多个 enhancer 按序执行，同名键 last-write-wins。
+
+### initialize 协议版本守卫
+
+配置 `ProtocolVersions` 后，`initialize` 请求的 `params.protocolVersion` 不在
+集合内即返回协议错误（客户端连接失败）。SDK 的协商表固定为 2024-11-05 /
+2025-03-26 / 2025-06-18，本集合**只能收窄不能扩张**；空集合接受 SDK 全部
+支持版本。
+
+### 装配示例
+
+```go
+cfg := genericserver.NewMCPServerConfig[Factory, Endpoints, ServiceFactory, StoreFactory]()
+cfg.RequestCtxEnrichers = []mcpcontrolv1.RequestCtxEnricher{
+	func(ctx context.Context, req *mcp.CallToolRequest) (context.Context, error) {
+		token := req.Extra.Header.Get("Authorization") // Extra 由 Streamable HTTP 逐请求填充
+		return context.WithValue(ctx, tokenKey{}, token), nil
+	},
+}
+cfg.ToolErrorEncoder = func(_ context.Context, _ *mcp.CallToolRequest, err error) *mcp.CallToolResult {
+	return &mcp.CallToolResult{
+		Meta:    mcp.Meta{"code": "InternalError"},
+		Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+		IsError: true,
+	}
+}
+cfg.ResultMetaEnhancers = []mcpcontrolv1.ResultMetaEnhancer{addElapsedMeta}
+cfg.MCPServing.ProtocolVersions = []string{"2025-06-18"}
+```
+
+全部字段的配置链（`MCPServerConfig` / `MCPServingOptions` / flag）见
+[generic_server/server](generic_server_server.md)。
+
+### 边界与限制
+
+- A1 输入是 `*mcp.CallToolRequest`：可读 `Extra.Header`、`Extra.TokenInfo`、
+  `Params.Meta`；SDK v1.0.0 不暴露原始 `*http.Request`；
+- A2 依赖「SDK 先构造默认错误帧、middleware 覆盖」的机制，SDK 大版本升级
+  时需复核；
+- 协议版本只能收窄，扩张需 SDK 支持；
+- 业务 `ReceiveMiddlewares` 挂在控制流中间件外层（先鉴权、后增强 ctx、可观测
+  已编码/增强的最终结果），二者顺序由 generic server 装配保证。
 
 ## 配置项说明
 
-框架本身无 Options 结构。会话保活间隔由
-[generic_server/server](generic_server_server.md) 从 `MCPServing.SessionIdleTimeoutM`
-（默认 1 分钟，flag `--mcp.session-idle-timeout`）映射到 SDK
-`ServerOptions.KeepAlive`：服务端按该间隔 ping 各会话，对端不响应即关闭
-会话；0 禁用保活检查。传输层无 chunkSize 类注入，`InitTransport(eps)`
-保持极简。
+框架本身无 Options 结构。以下配置均经
+[generic_server/server](generic_server_server.md) 的配置链注入：
+
+- `MCPServing.SessionIdleTimeoutM`（默认 1 分钟，flag `--mcp.session-idle-timeout`）
+  映射 SDK `ServerOptions.KeepAlive`：服务端按该间隔 ping 各会话，对端不响应
+  即关闭；0 禁用保活检查；
+- `MCPServing.Instructions`（flag `--mcp.instructions`）映射
+  `ServerOptions.Instructions`；
+- `MCPServing.ProtocolVersions`（flag `--mcp.protocol-versions`）交给 control/v1
+  收窄 initialize 接受版本；
+- `MCPServerConfig` 的 A1/A2/A3 字段（`RequestCtxEnrichers`、
+  `ToolErrorEncoder`、`ResultMetaEnhancers`）交给 control/v1 中间件，无 flag。
+
+传输层无 chunkSize 类注入，`InitTransport(eps)` 保持极简。
 
 ## 最小可运行示例（echo 工具）
 
@@ -231,15 +332,23 @@ txp.Greeting()),
    `IsError=true` 的工具结果（客户端 `CallTool` 不返回 error）；未知工具
    名、参数 schema 校验失败才是协议错误。resource/prompt 的普通错误则
    一律为协议错误。
-4. **会话由 SDK 托管**：框架不建独立 session 包；停机时 generic server
+4. **扩展点只挂在框架中间件**：A1/A2/A3 与协议版本守卫由
+   `control/v1.NewReceivingMiddleware` 统一承载，`transport/v1` 只在错误
+   路径调用 `EncodeToolError`；业务不需要（也不应）自行包装 handler。
+5. **A1 拿不到原始 HTTP 请求**：SDK v1.0.0 仅暴露 `RequestExtra`
+   （header/token）与 `Params.Meta`；需要 query/URI 等其余信息时须在
+   header 中传递。
+6. **被裁剪方法不可见**：`ApplyFilters` 裁掉的方法不挂载，`tools/list` 不
+   可见、`tools/call` 返回 SDK 原生“工具未知”协议错误，不新增错误码。
+7. **会话由 SDK 托管**：框架不建独立 session 包；停机时 generic server
    先遍历 `Server.Sessions()` 逐个 `Close()` 终止常驻 SSE 流，再
    `http.Server.Shutdown`（详见 server 篇）。
-5. **通知依赖 SDK 自动机制**：listChanged 等由 SDK 发送；业务自定义通知
+8. **通知依赖 SDK 自动机制**：listChanged 等由 SDK 发送；业务自定义通知
    发送 API 未暴露（后置里程碑）。
-6. **schema 由 wire struct 推导**：`mcp.AddTool` 对无法推导 schema 的
+9. **schema 由 wire struct 推导**：`mcp.AddTool` 对无法推导 schema 的
    In/Out 类型会 panic（SDK 行为）；wire struct 字段需可 JSON 序列化。
-7. **协议演进（待确认）**：2026-07-28 无状态规范细节与 go-sdk 支持时间线
+10. **协议演进（待确认）**：2026-07-28 无状态规范细节与 go-sdk 支持时间线
    尚未在本环境经官方渠道核实，当前基线为 SDK v1.0.0 稳定支持的
    2025-06-18/2025-11-25；无状态迁移作为后续里程碑跟踪。
-8. **测试**：`go test ./pkg/generic_server/framework/mcp/... ./examples/mcpserver/...`
+11. **测试**：`go test ./pkg/generic_server/framework/mcp/... ./examples/mcpserver/...`
    （由使用者自行执行）。
