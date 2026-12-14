@@ -10,6 +10,7 @@ import (
 
 	"github.com/ClessLi/component-base/pkg/core"
 	"github.com/ClessLi/component-base/pkg/errors"
+	mcpcontrolv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/control/v1"
 	mcpregisterv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/method_register/v1"
 	logV1 "github.com/ClessLi/component-base/pkg/log/v1"
 	"github.com/marmotedu/component-base/pkg/version"
@@ -38,6 +39,16 @@ type MCPServingInfo struct {
 	// session at this interval and closes sessions whose peer fails to
 	// respond. Zero disables keepalive checks.
 	SessionIdleTimeoutM int
+
+	// Instructions is the optional guidance text carried by the initialize
+	// response. Empty keeps the SDK default (no instructions).
+	Instructions string
+
+	// ProtocolVersions narrows the accepted initialize protocol versions. The
+	// SDK owns the negotiation table, so the set can only reject versions
+	// outside it, never add new ones. Empty accepts every SDK-supported
+	// version.
+	ProtocolVersions []string
 }
 
 // NewMCPServingInfo returns a MCPServingInfo with default values.
@@ -46,6 +57,34 @@ func NewMCPServingInfo() *MCPServingInfo {
 		MCPPath:             "/mcp",
 		SessionIdleTimeoutM: 1,
 	}
+}
+
+// HTTPTimeouts bounds the net/http server timeouts. Zero fields keep the
+// net/http defaults, so an unset HTTPTimeouts preserves the legacy behavior.
+type HTTPTimeouts struct {
+	// Read is the maximum duration for reading the entire request, including
+	// the body. Zero means no timeout.
+	Read time.Duration
+
+	// Write is the maximum duration before timing out writes of the response.
+	// Zero means no timeout.
+	Write time.Duration
+
+	// Idle is the maximum amount of time to wait for the next request when
+	// keep-alives are enabled. Zero uses the ReadTimeout value.
+	Idle time.Duration
+
+	// ReadHeader is the maximum duration for reading request headers. Zero
+	// uses the ReadTimeout value.
+	ReadHeader time.Duration
+}
+
+// ExtraRouteRegistrar registers business side routes (e.g. stats or admin
+// endpoints) on the same gin engine as the MCP entry. Registrars run after the
+// framework-owned routes; duplicate paths remain a business registration
+// responsibility because gin panics on conflicting routes.
+type ExtraRouteRegistrar interface {
+	Register(router *gin.Engine) error
 }
 
 // MCPImplementationInfo identifies the MCP server implementation in the
@@ -70,6 +109,35 @@ type MCPServerConfig[Txp, Ep, Svc, Store any] struct {
 	EnableMetrics   bool
 	PingTimeout     time.Duration
 	ShutdownTimeout time.Duration
+
+	// RequestCtxEnrichers enrich the per-tools/call context, in order, before
+	// the five-layer pipeline runs. Empty keeps the legacy behavior.
+	RequestCtxEnrichers []mcpcontrolv1.RequestCtxEnricher
+
+	// ToolErrorEncoder renders tool pipeline errors into CallToolResult frames.
+	// Nil keeps the SDK built-in error frame (current behavior).
+	ToolErrorEncoder mcpcontrolv1.ToolErrorEncoder
+
+	// ResultMetaEnhancers append cross-cutting _meta keys to successful tool
+	// results, in order. Empty keeps the legacy behavior.
+	ResultMetaEnhancers []mcpcontrolv1.ResultMetaEnhancer
+
+	// MethodFilters prune declared methods before registration. Empty keeps
+	// every declared method.
+	MethodFilters []mcpregisterv1.MethodFilter
+
+	// ExtraRoutes registers business side routes (stats, admin, ...) on the
+	// same gin engine as the MCP entry, after the framework-owned routes.
+	ExtraRoutes []ExtraRouteRegistrar
+
+	// HTTPTimeouts bounds the HTTP server timeouts. Zero fields keep the
+	// net/http defaults (current behavior).
+	HTTPTimeouts HTTPTimeouts
+
+	// ReceiveMiddlewares are business SDK receiving middlewares. They execute
+	// in registration order and wrap the framework control-flow middleware,
+	// so authentication can short-circuit before context enrichment.
+	ReceiveMiddlewares []mcp.Middleware
 }
 
 // NewMCPServerConfig returns a MCPServerConfig struct with the default values.
@@ -120,6 +188,26 @@ type CompletedMCPServerConfig[Txp, Ep, Svc, Store any] struct {
 type GenericMCPServer[Txp, Ep, Svc, Store any] struct {
 	// middlewareNames is the list of middleware names to install.
 	middlewareNames []string
+
+	// controlConfig carries the control-flow extensions (context enrichment,
+	// tool error encoding, _meta enhancement, protocol version guard). Nil when
+	// no extension is configured.
+	controlConfig *mcpcontrolv1.Config
+
+	// methodFilters prune declared methods before registration.
+	methodFilters []mcpregisterv1.MethodFilter
+
+	// instructions is the initialize response guidance text.
+	instructions string
+
+	// receiveMiddlewares are business SDK receiving middlewares, outermost first.
+	receiveMiddlewares []mcp.Middleware
+
+	// extraRoutes registers business side routes on the gin engine.
+	extraRoutes []ExtraRouteRegistrar
+
+	// httpTimeouts bounds the HTTP server timeouts.
+	httpTimeouts HTTPTimeouts
 
 	// SecureServingInfo holds configuration of the TLS server.
 	SecureServingInfo *SecureServingInfo
@@ -287,13 +375,15 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) initBiz() error {
 
 	// Build MCP method registers (counterpart of HTTP InitController and
 	// gRPC ServiceRegistrations). Biz hooks only declare what to register;
-	// the framework owns the registration control flow, and the SDK derives
-	// capability advertisement from the mounted method set.
+	// the framework owns the registration control flow (declarative filters
+	// then duplicate detection), and the SDK derives capability advertisement
+	// from the mounted method set.
 	logV1.Debug("Initializing method registers")
 	registrations, err := s.bizHooks.MethodRegistrations(txp)
 	if err != nil {
 		return errors.Wrap(err, "failed to build method registrations")
 	}
+	registrations = mcpregisterv1.ApplyFilters(registrations, s.methodFilters...)
 	s.methodRegisters = mcpregisterv1.GenerateMethodRegisters(registrations...)
 	logV1.Debug("Method registers initialized")
 
@@ -349,6 +439,22 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) cleanupRunState() {
 	_ = s.cleanupBiz()
 }
 
+// buildMCPControlConfig assembles the control-flow extension config. It returns
+// nil when no extension is configured, so the receiving middleware is not
+// mounted and the legacy behavior is preserved byte-for-byte.
+func buildMCPControlConfig[Txp, Ep, Svc, Store any](c *MCPServerConfig[Txp, Ep, Svc, Store]) *mcpcontrolv1.Config {
+	config := &mcpcontrolv1.Config{
+		RequestCtxEnrichers: c.RequestCtxEnrichers,
+		ToolErrorEncoder:    c.ToolErrorEncoder,
+		ResultMetaEnhancers: c.ResultMetaEnhancers,
+		ProtocolVersions:    c.MCPServing.ProtocolVersions,
+	}
+	if config.Empty() {
+		return nil
+	}
+	return config
+}
+
 // NewMCPServer returns a new GenericMCPServer instance from the given config.
 func (c CompletedMCPServerConfig[Txp, Ep, Svc, Store]) NewMCPServer(ctx context.Context, bizHooks MCPServerBizHooks[Txp, Ep, Svc, Store]) *GenericMCPServer[Txp, Ep, Svc, Store] {
 	if bizHooks == nil {
@@ -374,6 +480,12 @@ func (c CompletedMCPServerConfig[Txp, Ep, Svc, Store]) NewMCPServer(ctx context.
 		enableMetrics:       c.EnableMetrics,
 		enableProfiling:     c.EnableProfiling,
 		middlewareNames:     c.Middlewares,
+		controlConfig:       buildMCPControlConfig(c.MCPServerConfig),
+		methodFilters:       c.MethodFilters,
+		instructions:        c.MCPServing.Instructions,
+		receiveMiddlewares:  c.ReceiveMiddlewares,
+		extraRoutes:         c.ExtraRoutes,
+		httpTimeouts:        c.HTTPTimeouts,
 		bizHooks:            bizHooks,
 		gs:                  gs,
 		parentCtx:           ctx,
@@ -567,8 +679,23 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) buildServers() error {
 
 	s.mcpServer = mcp.NewServer(
 		&mcp.Implementation{Name: s.ServerInfo.Name, Version: s.ServerInfo.Version},
-		&mcp.ServerOptions{KeepAlive: s.SessionIdleTimeout},
+		&mcp.ServerOptions{
+			KeepAlive:    s.SessionIdleTimeout,
+			Instructions: s.instructions,
+		},
 	)
+
+	// Install the framework control-flow middleware first (innermost), then the
+	// business receiving middlewares (outermost, in registration order). Business
+	// middlewares can thereby authenticate before context enrichment and observe
+	// the final (encoded/enhanced) result, while the control-flow middleware
+	// still wraps the tool handler that reports errors via EncodeToolError.
+	if s.controlConfig != nil {
+		s.mcpServer.AddReceivingMiddleware(mcpcontrolv1.NewReceivingMiddleware(s.controlConfig))
+	}
+	if len(s.receiveMiddlewares) > 0 {
+		s.mcpServer.AddReceivingMiddleware(s.receiveMiddlewares...)
+	}
 
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		s.mu.Lock()
@@ -576,6 +703,18 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) buildServers() error {
 		return s.mcpServer
 	}, nil)
 	router.Any(s.MCPPath, gin.WrapH(handler))
+
+	// Install business side routes after the framework-owned routes. The MCP
+	// entry keeps its fixed path prefix; duplicate paths remain a business
+	// registration responsibility (gin panics on conflicting routes).
+	for _, route := range s.extraRoutes {
+		if route == nil {
+			continue
+		}
+		if err := route.Register(router); err != nil {
+			return errors.Wrap(err, "failed to register extra route")
+		}
+	}
 
 	s.Router = router
 	return nil
@@ -633,10 +772,7 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) startHTTPServer(
 
 	// Create new server under lock
 	s.mu.Lock()
-	newServer := &http.Server{
-		Addr:    address,
-		Handler: s.Router,
-	}
+	newServer := newHTTPServer(address, s.Router, s.httpTimeouts)
 	setServer(newServer)
 	serverToStart := newServer
 	s.mu.Unlock()
@@ -675,6 +811,19 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) startHTTPServer(
 
 	logV1.Infof("%s server started", serverType)
 	return nil
+}
+
+// newHTTPServer builds the HTTP server with the configured timeouts. Zero
+// fields keep the net/http defaults, preserving the legacy behavior.
+func newHTTPServer(address string, handler http.Handler, timeouts HTTPTimeouts) *http.Server {
+	return &http.Server{
+		Addr:              address,
+		Handler:           handler,
+		ReadTimeout:       timeouts.Read,
+		WriteTimeout:      timeouts.Write,
+		IdleTimeout:       timeouts.Idle,
+		ReadHeaderTimeout: timeouts.ReadHeader,
+	}
 }
 
 // Close gracefully shuts down the MCP server.

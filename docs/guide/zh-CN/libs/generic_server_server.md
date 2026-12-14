@@ -125,9 +125,11 @@ hooks.Shutdown；错误聚合为 `errors.NewAggregate`。
 
 | 签名 | 说明 |
 |------|------|
-| `type MCPServingInfo struct { MCPPath string; SessionIdleTimeoutM int }` / `func NewMCPServingInfo() *MCPServingInfo` | 默认 MCPPath=`/mcp`、SessionIdleTimeoutM=1（分钟） |
+| `type MCPServingInfo struct { MCPPath string; SessionIdleTimeoutM int; Instructions string; ProtocolVersions []string }` / `func NewMCPServingInfo() *MCPServingInfo` | 默认 MCPPath=`/mcp`、SessionIdleTimeoutM=1（分钟）；Instructions 映射 SDK `ServerOptions.Instructions`（空=无）；ProtocolVersions 收窄 initialize 接受的协议版本（空=接受 SDK 全部支持版本） |
+| `type HTTPTimeouts struct { Read, Write, Idle, ReadHeader time.Duration }` | net/http 四个超时；零值保持 net/http 默认行为 |
+| `type ExtraRouteRegistrar interface { Register(router *gin.Engine) error }` | 业务旁路路由注册钩子（stats/admin 等），在框架路由之后执行；路径冲突仍由 gin panic，属业务注册责任 |
 | `type MCPImplementationInfo struct { Name, Version string }` | initialize 响应的 serverInfo |
-| `type MCPServerConfig[Txp, Ep, Svc, Store any] struct { SecureServing; InsecureServing; MCPServing *MCPServingInfo; ServerInfo MCPImplementationInfo; Middlewares []string; Healthz, EnableProfiling, EnableMetrics bool; PingTimeout, ShutdownTimeout time.Duration }` | MCP 服务配置（**无 RA 字段**：MCP 客户端不走 Consul 发现） |
+| `type MCPServerConfig[Txp, Ep, Svc, Store any] struct { SecureServing; InsecureServing; MCPServing *MCPServingInfo; ServerInfo MCPImplementationInfo; Middlewares []string; Healthz, EnableProfiling, EnableMetrics bool; PingTimeout, ShutdownTimeout time.Duration; RequestCtxEnrichers []mcpcontrolv1.RequestCtxEnricher; ToolErrorEncoder mcpcontrolv1.ToolErrorEncoder; ResultMetaEnhancers []mcpcontrolv1.ResultMetaEnhancer; MethodFilters []mcpregisterv1.MethodFilter; ExtraRoutes []ExtraRouteRegistrar; HTTPTimeouts HTTPTimeouts; ReceiveMiddlewares []mcp.Middleware }` | MCP 服务配置（**无 RA 字段**：MCP 客户端不走 Consul 发现）；全部新字段零值兼容 |
 | `func NewMCPServerConfig[Txp, Ep, Svc, Store any]() *MCPServerConfig[Txp, Ep, Svc, Store]` | 默认：Healthz/Profiling/Metrics=true，Ping/Shutdown=30s |
 | `func (c *MCPServerConfig[Txp, Ep, Svc, Store]) Complete() CompletedMCPServerConfig[Txp, Ep, Svc, Store]` | 补 MCPServing/ServerInfo（`mcp-server`/`v0.0.0`）与 Ping/Shutdown=30s |
 | `func (c CompletedMCPServerConfig[Txp, Ep, Svc, Store]) NewMCPServer(ctx context.Context, bizHooks MCPServerBizHooks[Txp, Ep, Svc, Store]) *GenericMCPServer[Txp, Ep, Svc, Store]` | 流式构建方法；hooks/ctx nil → Panicf |
@@ -139,14 +141,21 @@ hooks.Shutdown；错误聚合为 `errors.NewAggregate`。
   `SessionIdleTimeoutM` 映射 SDK `ServerOptions.KeepAlive`：按间隔 ping
   会话，对端不响应即关闭；0 禁用。
 - **initBiz**：Store → Service → 中间件 → InitEndpoints → InitTransport(eps) →
-  MethodRegistrations →
-  [GenerateMethodRegisters](generic_server_framework_mcp.md)。
+  MethodRegistrations → `mcpregisterv1.ApplyFilters(registrations, MethodFilters...)`
+  → [GenerateMethodRegisters](generic_server_framework_mcp.md)。过滤器在生成注册表前
+  裁剪声明，被裁方法不挂载（list 不可见、call 为协议错误）。
 - **run**：Startup → buildServers（每轮新建 gin.Engine + mcp.Server；
-  `mcp.NewStreamableHTTPHandler` 的 getServer 闭包经互斥锁读当前 server，
-  经 `gin.WrapH` 挂 `router.Any(MCPPath)`；healthz/version 旁路同 HTTP；
-  metrics 的 ginprometheus 实例在 NewMCPServer 一次性创建，每轮仅
+  `mcp.NewServer` 传入 `ServerOptions{KeepAlive: SessionIdleTimeout,
+  Instructions}`；先装
+  [control/v1 控制流中间件](generic_server_framework_mcp.md)（内层，仅配置了扩展时），
+  再装 `ReceiveMiddlewares`（外层，注册顺序执行：可先鉴权、后增强 ctx、观测
+  已编码/增强的最终结果）；`mcp.NewStreamableHTTPHandler` 的 getServer 闭包经
+  互斥锁读当前 server，经 `gin.WrapH` 挂 `router.Any(MCPPath)`；healthz/version
+  旁路同 HTTP；最后依次执行 `ExtraRoutes[].Register(router)`，返回 error 时
+  包装上抛；metrics 的 ginprometheus 实例在 NewMCPServer 一次性创建，每轮仅
   `Use(router)` 挂载，避免重复注册导致重启后指标静默失效）→
-  registerMethods → 启动 insecure/secure HTTP → ping → errgroup.Wait。
+  registerMethods → 启动 insecure/secure HTTP（`newHTTPServer` 应用
+  `HTTPTimeouts` 四个超时）→ ping → errgroup.Wait。
 - **ping**：照搬 HTTP 的 `GET /healthz` 旁路（5s 客户端超时、1s→8s 指数退避、
   0.0.0.0→127.0.0.1 替换），且仅在 Healthz 开启时执行（镜像 grpc.go 门控，
   关闭 healthz 时跳过 ping）；MCP 协议级 ping 需先 initialize 建会话，未采用；
@@ -206,7 +215,16 @@ hooks.Shutdown；错误聚合为 `errors.NewAggregate`。
 
 同 GRPCServerRunOptions：`--server.healthz`（默认 true）、
 `--server.middlewares`（StringSlice）、`--server.ping-timeout` /
-`--server.shutdown-timeout`（默认 30s，校验 ≥0）。
+`--server.shutdown-timeout`（默认 30s，校验 ≥0），另加四个 HTTP 超时 flag：
+
+| flag                            | 默认值 | 校验 | 映射 |
+|---------------------------------|-----|----|----|
+| `--server.http-read-timeout`        | `0` | ≥0 | `MCPServerConfig.HTTPTimeouts.Read`（`http.Server.ReadTimeout`） |
+| `--server.http-write-timeout`       | `0` | ≥0 | `.Write`（`http.Server.WriteTimeout`） |
+| `--server.http-idle-timeout`        | `0` | ≥0 | `.Idle`（`http.Server.IdleTimeout`） |
+| `--server.http-read-header-timeout` | `0` | ≥0 | `.ReadHeader`（`http.Server.ReadHeaderTimeout`） |
+
+0 保持 net/http 默认行为（向后兼容）。
 
 ### InsecureServingOptions / SecureServingOptions
 
@@ -237,6 +255,8 @@ hooks.Shutdown；错误聚合为 `errors.NewAggregate`。
 | `--mcp.session-idle-timeout` | `1`（分钟）      | ≥0；映射 SDK KeepAlive，0 禁用保活检查；Complete 不覆盖显式 0 |
 | `--mcp.server-name`          | `mcp-server` | 非空；initialize 响应的 serverInfo.name         |
 | `--mcp.server-version`       | `v0.0.0`     | Complete 补空值；serverInfo.version           |
+| `--mcp.instructions`         | `""`        | 可选；映射 SDK `ServerOptions.Instructions`，空=不发送 |
+| `--mcp.protocol-versions`    | `[]`         | StringSlice；每个条目非空；空=接受 SDK 全部支持版本（只能收窄） |
 
 ### LoggerOptions（flag 前缀 `log.`）
 
@@ -360,5 +380,11 @@ defer lg.Flush()
     依赖 goroutine；MCP 无 RA 摘流步骤。
 11. **MCP 无 RA/profiling**：MCP 配置不含 RA 字段；profiling 与 HTTP/gRPC
     一样为 TODO 未实现。
-12. **测试**：`go test -race ./pkg/generic_server/server/... ./examples/apiserver/... ./examples/grpcserver/... ./examples/mcpserver/...`
+12. **MCP 扩展配置零值兼容**：未配置 RequestCtxEnrichers/ToolErrorEncoder/
+    ResultMetaEnhancers/ProtocolVersions 时不安装 control 中间件、
+    `EncodeToolError` 为 no-op，JSON-RPC 帧与旧版本字节级一致；A2 依赖「SDK
+    先构造默认错误帧、middleware 覆盖」机制，SDK 大版本升级需复核。
+13. **ExtraRoutes 路径冲突**：业务注册与 `/mcp`、`/healthz`、`/version` 重复时
+    由 gin panic，属业务注册责任；`Register` 返回 error 会被包装上抛、阻断启动。
+14. **测试**：`go test -race ./pkg/generic_server/server/... ./examples/apiserver/... ./examples/grpcserver/... ./examples/mcpserver/...`
     （由使用者自行执行）。

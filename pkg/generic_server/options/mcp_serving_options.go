@@ -11,10 +11,12 @@ import (
 
 // MCPServingOptions contains configuration for MCP serving.
 type MCPServingOptions[Txp, Ep, Svc, Store any] struct {
-	MCPPath                   string `json:"mcp-path"                  mapstructure:"mcp-path"`
-	SessionIdleTimeoutMinutes int    `json:"session-idle-timeout-minutes" mapstructure:"session-idle-timeout-minutes"`
-	ServerName                string `json:"server-name"               mapstructure:"server-name"`
-	ServerVersion             string `json:"server-version"            mapstructure:"server-version"`
+	MCPPath                   string   `json:"mcp-path"                  mapstructure:"mcp-path"`
+	SessionIdleTimeoutMinutes int      `json:"session-idle-timeout-minutes" mapstructure:"session-idle-timeout-minutes"`
+	ServerName                string   `json:"server-name"               mapstructure:"server-name"`
+	ServerVersion             string   `json:"server-version"            mapstructure:"server-version"`
+	Instructions              string   `json:"instructions"             mapstructure:"instructions"`
+	ProtocolVersions          []string `json:"protocol-versions"        mapstructure:"protocol-versions"`
 }
 
 // NewMCPServingOptions creates a new MCPServingOptions object with default parameters.
@@ -43,6 +45,13 @@ func (m *MCPServingOptions[Txp, Ep, Svc, Store]) AddFlags(fs *pflag.FlagSet) {
 
 	fs.StringVar(&m.ServerVersion, "mcp.server-version", m.ServerVersion,
 		"The server implementation version advertised in the MCP initialize response.")
+
+	fs.StringVar(&m.Instructions, "mcp.instructions", m.Instructions,
+		"Optional guidance text carried by the MCP initialize response. Empty omits the field.")
+
+	fs.StringSliceVar(&m.ProtocolVersions, "mcp.protocol-versions", m.ProtocolVersions,
+		"Optional protocol version allowlist for the initialize handshake, e.g. 2025-06-18. "+
+			"The set can only narrow the versions supported by the MCP SDK; empty accepts all of them.")
 }
 
 // Validate validates the MCP serving options.
@@ -59,6 +68,12 @@ func (m *MCPServingOptions[Txp, Ep, Svc, Store]) Validate() []error {
 
 	if m.ServerName == "" {
 		errs = append(errs, errors.New("--mcp.server-name: must not be empty"))
+	}
+
+	for _, version := range m.ProtocolVersions {
+		if version == "" {
+			errs = append(errs, errors.New("--mcp.protocol-versions: entries must not be empty"))
+		}
 	}
 
 	return errs
@@ -87,6 +102,8 @@ func (m *MCPServingOptions[Txp, Ep, Svc, Store]) ApplyTo(c *server.MCPServerConf
 	c.MCPServing = &server.MCPServingInfo{
 		MCPPath:             m.MCPPath,
 		SessionIdleTimeoutM: m.SessionIdleTimeoutMinutes,
+		Instructions:        m.Instructions,
+		ProtocolVersions:    m.ProtocolVersions,
 	}
 	c.ServerInfo = server.MCPImplementationInfo{
 		Name:    m.ServerName,

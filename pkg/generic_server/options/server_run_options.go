@@ -211,6 +211,13 @@ type MCPServerRunOptions[Txp, Ep, Svc, Store any] struct {
 	Middlewares     []string      `json:"middlewares"      mapstructure:"middlewares"`
 	PingTimeout     time.Duration `json:"ping-timeout"     mapstructure:"ping-timeout"`
 	ShutdownTimeout time.Duration `json:"shutdown-timeout" mapstructure:"shutdown-timeout"`
+
+	// HTTP server timeouts. Zero values keep the net/http defaults, preserving
+	// the legacy behavior.
+	HTTPReadTimeout       time.Duration `json:"http-read-timeout"        mapstructure:"http-read-timeout"`
+	HTTPWriteTimeout      time.Duration `json:"http-write-timeout"       mapstructure:"http-write-timeout"`
+	HTTPIdleTimeout       time.Duration `json:"http-idle-timeout"        mapstructure:"http-idle-timeout"`
+	HTTPReadHeaderTimeout time.Duration `json:"http-read-header-timeout" mapstructure:"http-read-header-timeout"`
 }
 
 // NewMCPServerRunOptions creates a new MCPServerRunOptions with default values.
@@ -238,6 +245,18 @@ func (s *MCPServerRunOptions[Txp, Ep, Svc, Store]) AddFlags(fs *pflag.FlagSet) {
 
 	fs.DurationVar(&s.ShutdownTimeout, "server.shutdown-timeout", s.ShutdownTimeout,
 		"Graceful shutdown timeout.")
+
+	fs.DurationVar(&s.HTTPReadTimeout, "server.http-read-timeout", s.HTTPReadTimeout,
+		"Maximum duration for reading the entire HTTP request, including the body. 0 means no timeout.")
+
+	fs.DurationVar(&s.HTTPWriteTimeout, "server.http-write-timeout", s.HTTPWriteTimeout,
+		"Maximum duration before timing out HTTP response writes. 0 means no timeout.")
+
+	fs.DurationVar(&s.HTTPIdleTimeout, "server.http-idle-timeout", s.HTTPIdleTimeout,
+		"Maximum duration to wait for the next keep-alive HTTP request. 0 uses the read timeout.")
+
+	fs.DurationVar(&s.HTTPReadHeaderTimeout, "server.http-read-header-timeout", s.HTTPReadHeaderTimeout,
+		"Maximum duration for reading HTTP request headers. 0 uses the read timeout.")
 }
 
 // Validate validates the MCP server run options.
@@ -255,6 +274,34 @@ func (s *MCPServerRunOptions[Txp, Ep, Svc, Store]) Validate() []error {
 		errs = append(errs, errors.Errorf(
 			"--server.shutdown-timeout %v: must be greater than or equal to 0",
 			s.ShutdownTimeout,
+		))
+	}
+
+	if s.HTTPReadTimeout < 0 {
+		errs = append(errs, errors.Errorf(
+			"--server.http-read-timeout %v: must be greater than or equal to 0",
+			s.HTTPReadTimeout,
+		))
+	}
+
+	if s.HTTPWriteTimeout < 0 {
+		errs = append(errs, errors.Errorf(
+			"--server.http-write-timeout %v: must be greater than or equal to 0",
+			s.HTTPWriteTimeout,
+		))
+	}
+
+	if s.HTTPIdleTimeout < 0 {
+		errs = append(errs, errors.Errorf(
+			"--server.http-idle-timeout %v: must be greater than or equal to 0",
+			s.HTTPIdleTimeout,
+		))
+	}
+
+	if s.HTTPReadHeaderTimeout < 0 {
+		errs = append(errs, errors.Errorf(
+			"--server.http-read-header-timeout %v: must be greater than or equal to 0",
+			s.HTTPReadHeaderTimeout,
 		))
 	}
 
@@ -281,6 +328,12 @@ func (s *MCPServerRunOptions[Txp, Ep, Svc, Store]) ApplyTo(c *server.MCPServerCo
 	c.Middlewares = s.Middlewares
 	c.PingTimeout = s.PingTimeout
 	c.ShutdownTimeout = s.ShutdownTimeout
+	c.HTTPTimeouts = server.HTTPTimeouts{
+		Read:       s.HTTPReadTimeout,
+		Write:      s.HTTPWriteTimeout,
+		Idle:       s.HTTPIdleTimeout,
+		ReadHeader: s.HTTPReadHeaderTimeout,
+	}
 
 	return nil
 }

@@ -1,8 +1,8 @@
 # component-base
 
 `github.com/ClessLi/component-base` 是一套 Go 通用组件基础库，为业务项目
-提供从**命令行骨架、日志、错误码**到**HTTP/gRPC 服务端框架与客户端 SDK**
-的整条工程化地基。设计目标：
+提供从**命令行骨架、日志、错误码**到**HTTP/gRPC/MCP 服务端框架与 HTTP/gRPC
+客户端 SDK**的整条工程化地基。设计目标：
 
 - **分层解耦**：服务端与客户端均按 transport → endpoint → middleware →
   service → store 分层，业务代码只实现本层契约，装配与生命周期交给框架；
@@ -19,7 +19,10 @@
 - zap 内核的统一日志门面，桥接 klog/logrus/distribution；
 - 方法级出入参日志中间件（HTTP/gRPC 通用）；
 - 通用服务端：BizHooks 装配、原子状态机、Consul 服务注册（skirnir）、
-  健康探测、优雅停机、Prometheus metrics（HTTP）；
+  健康探测、优雅停机、Prometheus metrics（HTTP/MCP）；
+- MCP 服务端（Streamable HTTP，基于官方 go-sdk）：五层框架、声明式方法
+  注册与过滤、控制流托管扩展（请求 ctx 注入 / 工具错误帧编码 / 成功结果
+  `_meta` 增强）、协议版本守卫、业务侧路由与 HTTP 超时配置；
 - gRPC 服务端流式分块发送与客户端透明聚合，调用方无流感知；
 - cobra 命令行骨架与 YAML 配置模板生成工具；
 - 错误码/文档代码生成器 codegen（AST + go/types 解析注释）。
@@ -38,7 +41,7 @@ component-base/
 │   ├── client-sdk/        # 客户端 SDK：grpc/v1、grpc_health/v1、http/v1
 │   ├── core/              # HTTP 请求/响应核心工具
 │   ├── errors/            # 错误码错误类型
-│   ├── generic_server/    # 服务端：framework/{http,grpc}、server、options、logger
+│   ├── generic_server/    # 服务端：framework/{http,grpc,mcp}、server、options、logger
 │   ├── genyaml/           # YAML 配置模板生成骨架
 │   ├── log/               # 日志门面 log/v1 及 klog/logrus/distribution 桥接
 │   ├── methodlog/         # 方法级日志中间件 methodlog/v1
@@ -46,7 +49,7 @@ component-base/
 │   ├── sort_map/          # 泛型有序 map
 │   └── utils/             # 反射判空、字符串/切片转换
 ├── tools/codegen/         # 错误码代码/文档生成器
-├── examples/              # 5 个可运行示例（见下文）
+├── examples/              # 6 个可运行示例（见下文）
 └── docs/                  # 中文文档（guide 使用指南、devel 开发规范）
 ```
 
@@ -101,7 +104,8 @@ service 为真实实现即可（各示例 doc.go 写有逐步复用指引）。
 | genyaml                   | Options → YAML 配置模板工具骨架                 | [genyaml.md](docs/guide/zh-CN/libs/genyaml.md)                                             |
 | framework/http            | HTTP 五层框架（gin）                          | [generic_server_framework_http.md](docs/guide/zh-CN/libs/generic_server_framework_http.md) |
 | framework/grpc            | gRPC 五层框架（一元/流式、服务注册编排）                 | [generic_server_framework_grpc.md](docs/guide/zh-CN/libs/generic_server_framework_grpc.md) |
-| generic_server/server     | 服务端生命周期、BizHooks、RA、健康探测                | [generic_server_server.md](docs/guide/zh-CN/libs/generic_server_server.md)                 |
+| framework/mcp             | MCP 五层框架（Streamable HTTP，官方 go-sdk）     | [generic_server_framework_mcp.md](docs/guide/zh-CN/libs/generic_server_framework_mcp.md)   |
+| generic_server/server     | 服务端生命周期（HTTP/gRPC/MCP）、BizHooks、RA、健康探测 | [generic_server_server.md](docs/guide/zh-CN/libs/generic_server_server.md)                 |
 | client-sdk/grpc/v1        | 领域类型 gRPC 客户端、流式透明聚合                    | [client_sdk_grpc.md](docs/guide/zh-CN/libs/client_sdk_grpc.md)                             |
 | client-sdk/grpc_health/v1 | gRPC 健康检查 Check/Watch                   | [client_sdk_grpc_health.md](docs/guide/zh-CN/libs/client_sdk_grpc_health.md)               |
 | client-sdk/http/v1        | 领域类型 HTTP 客户端、NilBody、路径参数              | [client_sdk_http.md](docs/guide/zh-CN/libs/client_sdk_http.md)                             |
@@ -135,6 +139,7 @@ go install github.com/ClessLi/component-base/tools/codegen@latest
 |------------|------------------------------|-------------------------------------|
 | apiserver  | HTTP 服务端（User CRUD）          | `go test ./examples/apiserver/...`  |
 | grpcserver | gRPC 服务端（Echo + 流式 Download） | `go test ./examples/grpcserver/...` |
+| mcpserver  | MCP 服务端（Echo 工具 + Greeting 资源） | `go test ./examples/mcpserver/...`  |
 | grpcclient | gRPC 客户端 SDK（自动拉起对端）         | `go test ./examples/grpcclient/...` |
 | httpclient | HTTP 客户端 SDK（自动拉起对端）         | `go test ./examples/httpclient/...` |
 | code       | 错误码定义 + codegen 产物           | `go test ./examples/code/...`       |
