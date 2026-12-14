@@ -1,7 +1,7 @@
 # examples 总览
 
-`examples/` 目录包含 5 个可运行、带测试的示例，覆盖 component-base 的核心
-使用路径：服务端（HTTP/gRPC）、客户端 SDK（HTTP/gRPC）与错误码工程化。
+`examples/` 目录包含 6 个可运行、带测试的示例，覆盖 component-base 的核心
+使用路径：服务端（HTTP/gRPC/MCP）、客户端 SDK（HTTP/gRPC）与错误码工程化。
 每个示例的 `doc.go` 都写有分层说明、复用步骤与运行指引，本文是其汇总索引。
 
 ## 示例清单
@@ -10,6 +10,7 @@
 |------------------------------------------------------|-----------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------|
 | [apiserver](../../../../examples/apiserver/doc.go)   | 基于 GenericAPIServer 的 HTTP API 服务端（内存 User CRUD）          | [generic_server/server](../libs/generic_server_server.md)、[framework/http](../libs/generic_server_framework_http.md)、[core](../libs/core.md)、[methodlog](../libs/methodlog.md) | 见下文                                   |
 | [grpcserver](../../../../examples/grpcserver/doc.go) | 基于 GenericGRPCServer 的 gRPC 服务端（一元 Echo + 服务端流式 Download） | [generic_server/server](../libs/generic_server_server.md)、[framework/grpc](../libs/generic_server_framework_grpc.md)                                                           | 见下文                                   |
+| [mcpserver](../../../../examples/mcpserver/doc.go)   | 基于 GenericMCPServer 的 MCP 服务端（echo 工具 + greeting 资源，Streamable HTTP） | [generic_server/server](../libs/generic_server_server.md)、[framework/mcp](../libs/generic_server_framework_mcp.md)、官方 go-sdk                                                    | 见下文                                   |
 | [grpcclient](../../../../examples/grpcclient/doc.go) | 分层 gRPC 客户端 SDK（grpcserver 的对端）                           | [client-sdk/grpc](../libs/client_sdk_grpc.md)                                                                                                                                  | 见下文                                   |
 | [httpclient](../../../../examples/httpclient/doc.go) | 分层 HTTP 客户端 SDK（apiserver 的对端）                            | [client-sdk/http](../libs/client_sdk_http.md)                                                                                                                                  | 见下文                                   |
 | [code](../../../../examples/code/doc.go)             | 错误码定义规范 + codegen 生成产物                                    | [errors](../libs/errors.md)、[tools/codegen](../tools/codegen.md)                                                                                                               | [错误码表（生成产物）](error_code_generated.md) |
@@ -113,6 +114,46 @@ protoc -I=../.. --go-grpc_out=../.. --go-grpc_opt=paths=source_relative ../../ap
 ```
 
 （在 `examples/grpcserver/cmd/genpb` 目录内执行。）
+
+## mcpserver：MCP 服务端
+
+五层结构（无需代码生成，SDK 由 wire struct 的 json tag 推导工具 schema）：
+
+```text
+examples/mcpserver/
+├── transport.go                # SDK 方法处理器工厂（NewToolHandler/NewResourceHandler）
+├── decoder.go / encoder.go     # Wire <-> 领域类型编解码（EchoRequest/EchoResponse 等）
+├── endpoint.go / middleware.go # 端点层 / 中间件层
+├── service.go / store.go       # 业务层 / 内存存储层
+├── register.go                 # NewToolRegistration / NewResourceRegistration 声明
+├── hooks.go / server.go        # MCPServerBizHooks + 装配链
+└── *_test.go                   # SDK 客户端经 Streamable HTTP 回环验证
+```
+
+装配链（与 [doc.go](../../../../examples/mcpserver/doc.go) 一致）：
+`Options → CreateConfigFromOptions → MCPServerConfig → cfg.Complete().NewMCPServer(ctx, hooks) → PrepareRun() → Run()`。
+
+Demo 两种能力形态：
+
+- **echo 工具**（tools/call）：SDK 反序列化参数到 EchoRequest，decode ->
+  endpoint -> encode 后由 SDK 填充 structured output；服务校验错误成为
+  `IsError=true` 的工具结果（非协议错误）；
+- **greeting 资源**（resources/read）：decoder 把资源 URI 映射为存储 key，
+  encoder 把载荷装进 text content。
+
+运行（默认监听 `127.0.0.1:8082`，insecure；MCP 单端点 `/mcp`，另有
+`/healthz`、`/version` 旁路）：
+
+```go
+func main() {
+if err := mcpserver.Run(mcpserver.NewOptions()); err != nil {
+log.Fatal(err)
+}
+}
+```
+
+测试（SDK 客户端走 initialize → tools/list → tools/call → 错误传播 →
+resources/read 路径）：`go test ./examples/mcpserver/...`
 
 ## grpcclient：gRPC 客户端 SDK
 

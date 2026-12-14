@@ -4,8 +4,9 @@
 
 `pkg/generic_server` 的 `server`、`options`、`logger` 三个包构成配置驱动的通用服务端：
 
-- **server**：`GenericAPIServer`（gin HTTP/HTTPS）与 `GenericGRPCServer`（gRPC），
-  统一生命周期（PrepareRun → Run → Close）、优雅停机、健康检查、（gRPC）RA 服务注册；
+- **server**：`GenericAPIServer`（gin HTTP/HTTPS）、`GenericGRPCServer`（gRPC）
+  与 `GenericMCPServer`（MCP Streamable HTTP），统一生命周期
+  （PrepareRun → Run → Close）、优雅停机、健康检查、（gRPC）RA 服务注册；
 - **options**：命令行 flag / 配置文件 → Options →（Validate/Complete/ApplyTo）→ Config；
 - **logger**：info/error 双通道日志初始化（目录创建 + [log/v1](log.md) Init + Flush）。
 
@@ -32,8 +33,8 @@ genericoptions "github.com/ClessLi/component-base/pkg/generic_server/options"
 
 ```text
 Options（flag/配置文件）→ Validate → Complete → ApplyTo
-  → APIServerConfig / GRPCServerConfig → Complete()
-  → completed.NewAPIServer(ctx, hooks) / completed.NewGRPCServer(ctx, hooks)
+  → APIServerConfig / GRPCServerConfig / MCPServerConfig → Complete()
+  → completed.NewAPIServer / NewGRPCServer / NewMCPServer(ctx, hooks)
   → PrepareRun() → Run()（阻塞）→ Close()（信号或手动）
 ```
 
@@ -43,6 +44,7 @@ Options（flag/配置文件）→ Validate → Complete → ApplyTo
 |-----------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `APIServerBizHooks[Svc, Store any]`           | `InitStore() (Store, error)` → `InitService(Store) (Svc, error)` → `RegisteredMiddlewares() (mwv1.Middlewares[Svc], error)` → `InitController(router *gin.Engine, svc Svc) error`；`Startup() error`（Run 时、监听前）；`Shutdown() error`（停机清理）                     |
 | `GRPCServerBizHooks[Txp, Ep, Svc, Store any]` | `InitStore` → `InitService` → `RegisteredMiddlewares` → `InitEndpoints(svc Svc) (Ep, error)` → `InitTransport(eps Ep, chunkSize int) (Txp, error)` → `ServiceRegistrations(txp Txp) ([]svcregisterv1.ServiceRegistration, error)`；`Startup` / `Shutdown` 同上 |
+| `MCPServerBizHooks[Txp, Ep, Svc, Store any]`  | `InitStore` → `InitService` → `RegisteredMiddlewares`（mcpmwv1）→ `InitEndpoints(svc Svc) (Ep, error)` → `InitTransport(eps Ep) (Txp, error)`（无 chunkSize 类注入）→ `MethodRegistrations(txp Txp) ([]mcpregisterv1.MethodRegistration, error)`；`Startup` / `Shutdown` 同上 |
 
 hooks 各方法只委托本层构造器，不做跨层装配；初始化失败的层由框架 defer 调用
 `Shutdown` 清理（要求 Shutdown 幂等）。
@@ -51,7 +53,8 @@ hooks 各方法只委托本层构造器，不做跨层装配；初始化失败�
 
 `ServerStateCreated(0) → ServerStateRunning(1) → ServerStateClosing(2) → ServerStateStopped(3)`，
 atomic CAS 迁移；`Close` 幂等可并发；Stopped 后可再次 `Run`（gRPC 每轮重建
-grpc.Server）；Run 前收到停机信号（`shutdownBeforeRun`）则拒绝启动。
+grpc.Server，MCP 每轮重建 gin.Engine + mcp.Server）；Run 前收到停机信号
+（`shutdownBeforeRun`）则拒绝启动。
 
 ## 关键类型与函数清单
 
@@ -118,19 +121,57 @@ hooks.Shutdown；错误聚合为 `errors.NewAggregate`。
 - **ReceiveTimeout**：`RecvTimeoutM` 分钟转 `time.Duration` 存于服务器字段，
   当前源码未见消费点（待确认）。
 
-### options/（6 文件）
+### server/mcp.go
+
+| 签名 | 说明 |
+|------|------|
+| `type MCPServingInfo struct { MCPPath string; SessionIdleTimeoutM int }` / `func NewMCPServingInfo() *MCPServingInfo` | 默认 MCPPath=`/mcp`、SessionIdleTimeoutM=1（分钟） |
+| `type MCPImplementationInfo struct { Name, Version string }` | initialize 响应的 serverInfo |
+| `type MCPServerConfig[Txp, Ep, Svc, Store any] struct { SecureServing; InsecureServing; MCPServing *MCPServingInfo; ServerInfo MCPImplementationInfo; Middlewares []string; Healthz, EnableProfiling, EnableMetrics bool; PingTimeout, ShutdownTimeout time.Duration }` | MCP 服务配置（**无 RA 字段**：MCP 客户端不走 Consul 发现） |
+| `func NewMCPServerConfig[Txp, Ep, Svc, Store any]() *MCPServerConfig[Txp, Ep, Svc, Store]` | 默认：Healthz/Profiling/Metrics=true，Ping/Shutdown=30s |
+| `func (c *MCPServerConfig[Txp, Ep, Svc, Store]) Complete() CompletedMCPServerConfig[Txp, Ep, Svc, Store]` | 补 MCPServing/ServerInfo（`mcp-server`/`v0.0.0`）与 Ping/Shutdown=30s |
+| `func (c CompletedMCPServerConfig[Txp, Ep, Svc, Store]) NewMCPServer(ctx context.Context, bizHooks MCPServerBizHooks[Txp, Ep, Svc, Store]) *GenericMCPServer[Txp, Ep, Svc, Store]` | 流式构建方法；hooks/ctx nil → Panicf |
+| `func (s *GenericMCPServer[Txp, Ep, Svc, Store]) PrepareRun() PreparedGenericMCPServer` | 无任何 serving → Panicf；initBiz → initLifecycle |
+| `func (s *GenericMCPServer[Txp, Ep, Svc, Store]) Close() error` | 幂等：先关 SDK 会话（终止 SSE）→ HTTP Shutdown（超时强制 Close）→ cancel → hooks.Shutdown |
+
+- **SDK 边界**：官方 go-sdk（`github.com/modelcontextprotocol/go-sdk/mcp`）
+  托管 JSON-RPC、initialize 握手、能力协商与会话；框架只管生命周期。
+  `SessionIdleTimeoutM` 映射 SDK `ServerOptions.KeepAlive`：按间隔 ping
+  会话，对端不响应即关闭；0 禁用。
+- **initBiz**：Store → Service → 中间件 → InitEndpoints → InitTransport(eps) →
+  MethodRegistrations →
+  [GenerateMethodRegisters](generic_server_framework_mcp.md)。
+- **run**：Startup → buildServers（每轮新建 gin.Engine + mcp.Server；
+  `mcp.NewStreamableHTTPHandler` 的 getServer 闭包经互斥锁读当前 server，
+  经 `gin.WrapH` 挂 `router.Any(MCPPath)`；healthz/version 旁路同 HTTP；
+  metrics 的 ginprometheus 实例在 NewMCPServer 一次性创建，每轮仅
+  `Use(router)` 挂载，避免重复注册导致重启后指标静默失效）→
+  registerMethods → 启动 insecure/secure HTTP → ping → errgroup.Wait。
+- **ping**：照搬 HTTP 的 `GET /healthz` 旁路（5s 客户端超时、1s→8s 指数退避、
+  0.0.0.0→127.0.0.1 替换），且仅在 Healthz 开启时执行（镜像 grpc.go 门控，
+  关闭 healthz 时跳过 ping）；MCP 协议级 ping 需先 initialize 建会话，未采用；
+  secure 侧无 ping（源码 TODO，与 HTTP 现状一致）。
+- **close**：先遍历 `mcpServer.Sessions()` 逐个 `session.Close()` 终止常驻
+  SSE 流（否则 `http.Server.Shutdown` 会挂到超时）→ 并行 Shutdown
+  （ShutdownTimeout 上限，超时强制 `Close()`，采用 gRPC 式兜底而非 HTTP 式
+  仅记错误）→ cancel → hooks.Shutdown。run 失败路径的 cleanupRunState
+  同样先关会话再停 HTTP（强制 Close 不会关闭 SDK 会话，不先关会泄漏）。
+
+### options/（7 文件）
 
 所有 Options 均实现 `AddFlags(*pflag.FlagSet)`、`Validate() []error`、
 `Complete() error`、`ApplyTo(...)`（Serving 类为 `ApplyToAPIConfig` 方法；
-应用到 gRPC config 时为包级泛型函数 `ApplyInsecureServingToGRPCConfig` /
-`ApplySecureServingToGRPCConfig`，Txp/Ep 从 config 实参推导）。
+应用到 gRPC/MCP config 时为包级泛型函数 `ApplyInsecureServingToGRPCConfig` /
+`ApplySecureServingToGRPCConfig` / `ApplyInsecureServingToMCPConfig` /
+`ApplySecureServingToMCPConfig`，Txp/Ep 从 config 实参推导）。
 
 | 类型（文件）                                                                                                 | 构造器                                                             |
 |--------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------|
-| `APIServerRunOptions[Svc, Store]` / `GRPCServerRunOptions[Txp, Ep, Svc, Store]`（server_run_options.go） | `NewAPIServerRunOptions` / `NewGRPCServerRunOptions`            |
+| `APIServerRunOptions[Svc, Store]` / `GRPCServerRunOptions[Txp, Ep, Svc, Store]` / `MCPServerRunOptions[Txp, Ep, Svc, Store]`（server_run_options.go） | `NewAPIServerRunOptions` / `NewGRPCServerRunOptions` / `NewMCPServerRunOptions` |
 | `InsecureServingOptions[Svc, Store]`（insecure_serving_options.go，另有 `Addr() string`）                   | `NewInsecureServingOptions`                                     |
 | `SecureServingOptions[Svc, Store]`（secure_serving_options.go，含 `CertKey`/`GeneratableKeyCert`）         | `NewSecureServingOptions`                                       |
 | `GRPCServingOptions[Txp, Ep, Svc, Store]`（grpc_serving_options.go）                                     | `NewGRPCServingOptions`                                         |
+| `MCPServingOptions[Txp, Ep, Svc, Store]`（mcp_serving_options.go）                                       | `NewMCPServingOptions`                                          |
 | `RAOptions[Txp, Ep, Svc, Store]`（ra_options.go）                                                        | `NewRAOptions`                                                  |
 | `LoggerOptions`（logger_options.go，非泛型；另有 `WithProjectName`/`WithLogBaseDir` 链式方法）                      | `NewLoggerOptions` / `NewLoggerOptionsWithProject(projectName)` |
 
@@ -161,6 +202,12 @@ hooks.Shutdown；错误聚合为 `errors.NewAggregate`。
 
 同上但无 mode/health-check-path；`--server.middlewares` 为 StringSlice（逗号分隔）。
 
+### MCPServerRunOptions
+
+同 GRPCServerRunOptions：`--server.healthz`（默认 true）、
+`--server.middlewares`（StringSlice）、`--server.ping-timeout` /
+`--server.shutdown-timeout`（默认 30s，校验 ≥0）。
+
 ### InsecureServingOptions / SecureServingOptions
 
 | flag                                                       | 默认值                      | 说明                                                |
@@ -181,6 +228,15 @@ hooks.Shutdown；错误聚合为 `errors.NewAggregate`。
 | `--grpc.receive-timeout` | `1`（分钟）     | >0                        |
 | `--ra.host`              | `""`（禁用 RA） | 非空时 port 必须 1-65535       |
 | `--ra.port`              | `0`         | ApplyTo 时 port=0 → RA=nil |
+
+### MCPServingOptions（flag 前缀 `mcp.`）
+
+| flag                         | 默认值          | 校验/说明                                    |
+|------------------------------|--------------|------------------------------------------|
+| `--mcp.path`                 | `/mcp`       | 非空时必须以 `/` 开头；Streamable HTTP 单端点        |
+| `--mcp.session-idle-timeout` | `1`（分钟）      | ≥0；映射 SDK KeepAlive，0 禁用保活检查；Complete 不覆盖显式 0 |
+| `--mcp.server-name`          | `mcp-server` | 非空；initialize 响应的 serverInfo.name         |
+| `--mcp.server-version`       | `v0.0.0`     | Complete 补空值；serverInfo.version           |
 
 ### LoggerOptions（flag 前缀 `log.`）
 
@@ -267,8 +323,9 @@ defer lg.Flush()
 - **[app](app.md)**：Options 经 app 的 flag/viper 体系绑定；examples 以库形式组装，
   业务项目通常再包一层 app.NewApp。
 - **[framework/http](generic_server_framework_http.md) /
-  [framework/grpc](generic_server_framework_grpc.md)**：hooks 消费其契约类型；
-  gRPC 注册控制流程由 service_register 包执行。
+  [framework/grpc](generic_server_framework_grpc.md) /
+  [framework/mcp](generic_server_framework_mcp.md)**：hooks 消费其契约类型；
+  gRPC/MCP 注册控制流程分别由 service_register / method_register 包执行。
 - **[log/v1](log.md) / [methodlog](methodlog.md)**：logger 包封装双通道 Init；
   框架自身日志全部走 log/v1 全局。
 - **[core](core.md)**：healthz/version 端点用 `core.WriteResponse`。
@@ -276,7 +333,7 @@ defer lg.Flush()
 - **[client-sdk/grpc_health](client_sdk_grpc_health.md)**：gRPC 启动 ping 客户端。
 - 外部依赖：gin、go-gin-prometheus、marmotedu/iam shutdown（POSIX 信号）、
   marmotedu/component-base（homedir/version）、skirnir discover（Consul RA）、
-  satori/go.uuid、errgroup。
+  satori/go.uuid、errgroup、modelcontextprotocol/go-sdk（MCP 协议面）。
 
 ## 注意事项、限制与常见问题
 
@@ -297,5 +354,11 @@ defer lg.Flush()
 7. **RA 注册失败不阻断启动**：仅 Warn；服务仍正常监听。
 8. **Namespace 字段未消费**：`GRPCServerConfig.Namespace` 当前源码未见使用（待确认）。
 9. **ReceiveTimeout 未消费**：见上文 grpc.go 小节（待确认）。
-10. **测试**：`go test -race ./examples/apiserver/... ./examples/grpcserver/...`
+10. **MCP 停机顺序**：先关 SDK 会话终止常驻 SSE 流，再 HTTP Shutdown
+    （超时强制 Close），最后 cancel ctx 与 hooks.Shutdown；run 失败路径的
+    cleanupRunState 同样先关会话再停 HTTP，但 cancel 提前至最前以尽快终止
+    依赖 goroutine；MCP 无 RA 摘流步骤。
+11. **MCP 无 RA/profiling**：MCP 配置不含 RA 字段；profiling 与 HTTP/gRPC
+    一样为 TODO 未实现。
+12. **测试**：`go test -race ./pkg/generic_server/server/... ./examples/apiserver/... ./examples/grpcserver/... ./examples/mcpserver/...`
     （由使用者自行执行）。
