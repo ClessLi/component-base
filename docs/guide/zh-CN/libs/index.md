@@ -32,6 +32,7 @@
 |----------------|---------------------------------------------------------------|-----------------------------------------------------------------------------------------|----------------------------------------------------------------------|
 | framework/http | HTTP 五层框架：泛型 Endpoint/Middleware/Decoder/Encoder/Handler（gin） | `pkg/generic_server/framework/http/{endpoint,middleware,transport}/v1`                  | [generic_server_framework_http.md](generic_server_framework_http.md) |
 | framework/grpc | gRPC 五层框架：一元/服务端流式 handler、服务注册与健康状态编排                        | `pkg/generic_server/framework/grpc/{endpoint,middleware,service_register,transport}/v1` | [generic_server_framework_grpc.md](generic_server_framework_grpc.md) |
+| framework/mcp  | MCP 五层框架：官方 go-sdk 适配 tool/resource/prompt handler、方法注册编排            | `pkg/generic_server/framework/mcp/{endpoint,middleware,method_register,transport}/v1`   | [generic_server_framework_mcp.md](generic_server_framework_mcp.md)   |
 | server         | 通用服务端生命周期：BizHooks、状态机、RA 注册、健康探测、优雅停机                        | `pkg/generic_server/server`（含 options、logger）                                           | [generic_server_server.md](generic_server_server.md)                 |
 
 ### 客户端 SDK（client-sdk）
@@ -54,12 +55,17 @@
 5. [app](app.md)：命令行入口装配；
 6. 对照 [examples/apiserver](../examples/index.md) 通读落地代码。
 
-**路线 B：构建 gRPC 服务端**
+**路线 B：构建 gRPC / MCP 服务端**
 
 路线 A 的 1、2 步后，改读
 [generic_server_framework_grpc](generic_server_framework_grpc.md)（重点流式
 分块协议与服务注册编排）→ [generic_server_server](generic_server_server.md)
 （gRPC 侧 hooks/ping/RA）→ 对照 examples/grpcserver。
+
+MCP 分支：[generic_server_framework_mcp](generic_server_framework_mcp.md)
+（重点 SDK 边界、方法注册编排与工具/协议错误语义）→
+[generic_server_server](generic_server_server.md)（MCP 侧 hooks/会话停机）→
+对照 examples/mcpserver。
 
 **路线 C：构建客户端 SDK**
 
@@ -75,7 +81,7 @@
 
 ## 相邻文档
 
-- [examples 总览](../examples/index.md)：5 个可运行示例与测试指引；
+- [examples 总览](../examples/index.md)：6 个可运行示例与测试指引；
 - [tools/codegen](../tools/codegen.md)：命令行参数全表与注释解析规则；
 - [错误码表（生成产物）](../examples/error_code_generated.md)；
 - [提交 scope 规范](../../../devel/zh-CN/scope.md)：贡献前必读。
