@@ -204,3 +204,83 @@ func (s *GRPCServerRunOptions[Txp, Ep, Svc, Store]) ApplyTo(c *server.GRPCServer
 
 	return nil
 }
+
+// MCPServerRunOptions contains the options for running a generic MCP server.
+type MCPServerRunOptions[Txp, Ep, Svc, Store any] struct {
+	Healthz         bool          `json:"healthz"          mapstructure:"healthz"`
+	Middlewares     []string      `json:"middlewares"      mapstructure:"middlewares"`
+	PingTimeout     time.Duration `json:"ping-timeout"     mapstructure:"ping-timeout"`
+	ShutdownTimeout time.Duration `json:"shutdown-timeout" mapstructure:"shutdown-timeout"`
+}
+
+// NewMCPServerRunOptions creates a new MCPServerRunOptions with default values.
+func NewMCPServerRunOptions[Txp, Ep, Svc, Store any]() (o *MCPServerRunOptions[Txp, Ep, Svc, Store]) {
+	defaults := server.NewMCPServerConfig[Txp, Ep, Svc, Store]()
+
+	return &MCPServerRunOptions[Txp, Ep, Svc, Store]{
+		Healthz:         defaults.Healthz,
+		Middlewares:     defaults.Middlewares,
+		PingTimeout:     defaults.PingTimeout,
+		ShutdownTimeout: defaults.ShutdownTimeout,
+	}
+}
+
+// AddFlags adds flags for the MCP server to the specified FlagSet.
+func (s *MCPServerRunOptions[Txp, Ep, Svc, Store]) AddFlags(fs *pflag.FlagSet) {
+	fs.BoolVar(&s.Healthz, "server.healthz", s.Healthz,
+		"Enable healthz side route for health checks.")
+
+	fs.StringSliceVar(&s.Middlewares, "server.middlewares", s.Middlewares,
+		"List of middlewares to enable. If empty, default middlewares will be used.")
+
+	fs.DurationVar(&s.PingTimeout, "server.ping-timeout", s.PingTimeout,
+		"Timeout for health check pings.")
+
+	fs.DurationVar(&s.ShutdownTimeout, "server.shutdown-timeout", s.ShutdownTimeout,
+		"Graceful shutdown timeout.")
+}
+
+// Validate validates the MCP server run options.
+func (s *MCPServerRunOptions[Txp, Ep, Svc, Store]) Validate() []error {
+	errs := make([]error, 0)
+
+	if s.PingTimeout < 0 {
+		errs = append(errs, errors.Errorf(
+			"--server.ping-timeout %v: must be greater than or equal to 0",
+			s.PingTimeout,
+		))
+	}
+
+	if s.ShutdownTimeout < 0 {
+		errs = append(errs, errors.Errorf(
+			"--server.shutdown-timeout %v: must be greater than or equal to 0",
+			s.ShutdownTimeout,
+		))
+	}
+
+	return errs
+}
+
+// Complete fills in default values for unset fields.
+func (s *MCPServerRunOptions[Txp, Ep, Svc, Store]) Complete() error {
+	if s.Middlewares == nil {
+		s.Middlewares = []string{}
+	}
+	if s.PingTimeout == 0 {
+		s.PingTimeout = 30 * time.Second
+	}
+	if s.ShutdownTimeout == 0 {
+		s.ShutdownTimeout = 30 * time.Second
+	}
+	return nil
+}
+
+// ApplyTo applies the run options to the MCP server config.
+func (s *MCPServerRunOptions[Txp, Ep, Svc, Store]) ApplyTo(c *server.MCPServerConfig[Txp, Ep, Svc, Store]) error {
+	c.Healthz = s.Healthz
+	c.Middlewares = s.Middlewares
+	c.PingTimeout = s.PingTimeout
+	c.ShutdownTimeout = s.ShutdownTimeout
+
+	return nil
+}

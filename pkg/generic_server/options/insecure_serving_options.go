@@ -49,6 +49,16 @@ func ApplyInsecureServingToGRPCConfig[Txp, Ep, Svc, Store any](i *InsecureServin
 	return nil
 }
 
+// ApplyInsecureServingToMCPConfig applies the insecure serving options to the MCP server config.
+// It is a package-level function because the MCP config carries endpoint/transport
+// type parameters that this shared options type does not carry; they are
+// inferred from the config argument.
+func ApplyInsecureServingToMCPConfig[Txp, Ep, Svc, Store any](i *InsecureServingOptions[Svc, Store], c *server.MCPServerConfig[Txp, Ep, Svc, Store]) error {
+	c.InsecureServing = i.buildInsecureServingInfo()
+
+	return nil
+}
+
 // buildInsecureServingInfo builds InsecureServingInfo from options, returns nil if insecure serving is disabled.
 func (i *InsecureServingOptions[Svc, Store]) buildInsecureServingInfo() *server.InsecureServingInfo {
 	if i == nil || i.BindPort == 0 {
