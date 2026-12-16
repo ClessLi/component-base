@@ -181,6 +181,14 @@ type extensionFixture struct {
 }
 
 func newExtensionFixture(t *testing.T, configure func(*MCPServerConfig[any, any, any, any])) *extensionFixture {
+	return newExtensionFixtureWithRegistrations(t, configure, extensionMethodRegistrations())
+}
+
+func newExtensionFixtureWithRegistrations(
+	t *testing.T,
+	configure func(*MCPServerConfig[any, any, any, any]),
+	registrations []mcpregisterv1.MethodRegistration,
+) *extensionFixture {
 	t.Helper()
 
 	config := NewMCPServerConfig[any, any, any, any]()
@@ -192,7 +200,7 @@ func newExtensionFixture(t *testing.T, configure func(*MCPServerConfig[any, any,
 		configure(config)
 	}
 
-	hooks := &extensionHooks{registrations: extensionMethodRegistrations()}
+	hooks := &extensionHooks{registrations: registrations}
 	s := config.Complete().NewMCPServer(context.Background(), hooks)
 
 	if err := s.initBiz(); err != nil {
@@ -209,6 +217,7 @@ func newExtensionFixture(t *testing.T, configure func(*MCPServerConfig[any, any,
 	// production session cleanup path (terminating those streams) before the
 	// listener teardown.
 	t.Cleanup(func() {
+		s.shutdownURLAuthCoordinator()
 		s.closeMCPSessions()
 		ts.Close()
 	})
@@ -217,17 +226,50 @@ func newExtensionFixture(t *testing.T, configure func(*MCPServerConfig[any, any,
 }
 
 func (f *extensionFixture) tryConnect(ctx context.Context) (*mcp.ClientSession, error) {
-	client := mcp.NewClient(&mcp.Implementation{Name: "extension-client", Version: "v0.0.0"}, nil)
+	return f.tryConnectWith(ctx, nil)
+}
+
+func (f *extensionFixture) tryConnectWith(ctx context.Context, opts *mcp.ClientOptions) (*mcp.ClientSession, error) {
+	return f.tryConnectWithTransport(ctx, opts, nil)
+}
+
+func (f *extensionFixture) tryConnectWithTransport(
+	ctx context.Context,
+	opts *mcp.ClientOptions,
+	transport http.RoundTripper,
+) (*mcp.ClientSession, error) {
+	client := mcp.NewClient(&mcp.Implementation{Name: "extension-client", Version: "v0.0.0"}, opts)
+	path := f.server.MCPPath
+	if path == "" {
+		path = "/mcp"
+	}
+	if transport == nil {
+		transport = &extensionHTTPClient{base: http.DefaultTransport}
+	}
 	return client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:   f.http.URL + "/mcp",
-		HTTPClient: &http.Client{Transport: &extensionHTTPClient{base: http.DefaultTransport}},
+		Endpoint:   f.http.URL + path,
+		HTTPClient: &http.Client{Transport: transport},
 	}, nil)
 }
 
 func (f *extensionFixture) connect(t *testing.T) *mcp.ClientSession {
 	t.Helper()
+	return f.connectWith(t, nil)
+}
 
-	cs, err := f.tryConnect(context.Background())
+func (f *extensionFixture) connectWith(t *testing.T, opts *mcp.ClientOptions) *mcp.ClientSession {
+	t.Helper()
+	return f.connectWithTransport(t, opts, nil)
+}
+
+func (f *extensionFixture) connectWithTransport(
+	t *testing.T,
+	opts *mcp.ClientOptions,
+	transport http.RoundTripper,
+) *mcp.ClientSession {
+	t.Helper()
+
+	cs, err := f.tryConnectWithTransport(context.Background(), opts, transport)
 	if err != nil {
 		t.Fatalf("connect MCP endpoint failed: %v", err)
 	}
@@ -542,4 +584,118 @@ func firstText(t *testing.T, content []mcp.Content) *mcp.TextContent {
 		t.Fatalf("expected the first content block to be text, got %T", content[0])
 	}
 	return text
+}
+
+// mcpInitializeRequestBody is a minimal single-message initialize request used
+// by raw HTTP tests to exercise the Streamable HTTP handler without the SDK
+// client.
+const mcpInitializeRequestBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"raw-test","version":"v0.0.0"}}}`
+
+func rawMCPPostRequest(t *testing.T, url string, configure func(*http.Request)) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(mcpInitializeRequestBody))
+	if err != nil {
+		t.Fatalf("build request failed: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if configure != nil {
+		configure(req)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	return resp
+}
+
+func TestMCPStreamableHTTPOptions(t *testing.T) {
+	t.Run("defaults keep SDK DNS rebinding and cross-origin protections", func(t *testing.T) {
+		fixture := newExtensionFixture(t, nil)
+		url := fixture.http.URL + "/mcp"
+
+		resp := rawMCPPostRequest(t, url, func(req *http.Request) {
+			req.Host = "evil.example"
+		})
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected DNS rebinding protection to reject the external Host with 403, got %d", resp.StatusCode)
+		}
+
+		resp = rawMCPPostRequest(t, url, func(req *http.Request) {
+			req.Header.Set("Origin", "https://evil.example")
+		})
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected cross-origin protection to reject the external Origin with 403, got %d", resp.StatusCode)
+		}
+
+		resp = rawMCPPostRequest(t, url, func(req *http.Request) {
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		})
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnsupportedMediaType {
+			t.Fatalf("expected Content-Type validation to reject parameters with 415, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("configured options are passed to the SDK handler", func(t *testing.T) {
+		fixture := newExtensionFixture(t, func(config *MCPServerConfig[any, any, any, any]) {
+			config.MCPServing.StreamableHTTPOptions = &mcp.StreamableHTTPOptions{
+				DisableLocalhostProtection: true,
+				JSONResponse:               true,
+			}
+		})
+		url := fixture.http.URL + "/mcp"
+
+		// Explicitly opting out of localhost protection allows the external Host
+		// while JSONResponse yields a finite application/json response.
+		resp := rawMCPPostRequest(t, url, func(req *http.Request) {
+			req.Host = "evil.example"
+		})
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("failed to read response: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected external Host to pass with localhost protection disabled, got %d: %s", resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("Content-Type"); got != "application/json" {
+			t.Fatalf("expected JSONResponse=true to return application/json, got %q", got)
+		}
+
+		resp = rawMCPPostRequest(t, url, func(req *http.Request) {
+			req.Header.Set("Origin", "https://evil.example")
+		})
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected cross-origin protection to remain enabled, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("application CrossOriginProtection hook is honored", func(t *testing.T) {
+		cop := http.NewCrossOriginProtection()
+		if err := cop.AddTrustedOrigin("https://trusted.example"); err != nil {
+			t.Fatalf("AddTrustedOrigin failed: %v", err)
+		}
+		fixture := newExtensionFixture(t, func(config *MCPServerConfig[any, any, any, any]) {
+			config.MCPServing.StreamableHTTPOptions = &mcp.StreamableHTTPOptions{
+				CrossOriginProtection: cop,
+				JSONResponse:          true,
+			}
+		})
+
+		resp := rawMCPPostRequest(t, fixture.http.URL+"/mcp", func(req *http.Request) {
+			req.Header.Set("Origin", "https://trusted.example")
+		})
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("failed to read response: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected trusted origin to be accepted, got %d: %s", resp.StatusCode, body)
+		}
+	})
 }

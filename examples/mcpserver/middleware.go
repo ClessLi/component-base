@@ -67,6 +67,24 @@ func (l *loggingDemoService) Echo(ctx context.Context, message string) (string, 
 	return resp, err
 }
 
+func (l *loggingDemoService) SecureEcho(ctx context.Context, message string) (string, error) {
+	var resp string
+	err := methodlog.New(ctx, l.next.SecureEcho).
+		AddInfos(func() []interface{} {
+			return []interface{}{"message", message}
+		}).
+		Result(func() string {
+			return resp
+		}).
+		Action(func(m func(context.Context, string) (string, error)) error {
+			var e error
+			resp, e = m(ctx, message)
+			return e
+		}).
+		Do()
+	return resp, err
+}
+
 func (l *loggingDemoService) Read(ctx context.Context, key string) ([]byte, error) {
 	var resp []byte
 	err := methodlog.New(ctx, l.next.Read).

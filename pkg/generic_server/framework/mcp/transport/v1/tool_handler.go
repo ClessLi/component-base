@@ -23,7 +23,10 @@ import (
 // Each pipeline error is additionally offered to the framework control-flow
 // middleware via control.EncodeToolError: when a server-level ToolErrorEncoder
 // is configured, its result replaces the SDK built-in error frame without
-// changing this handler shape (zero business-side wrapping).
+// changing this handler shape (zero business-side wrapping). The same call is
+// how control/v1 recognizes a wrapped URLAuthRequirement returned by the
+// endpoint, so URL mode elicitation authentication also needs no handler
+// wrapping on the business side.
 func NewToolHandler[WireReq, DomainReq, DomainResp, WireResp any](
 	ep epv1.Endpoint[DomainReq, DomainResp],
 	decoder Decoder[WireReq, DomainReq],

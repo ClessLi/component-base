@@ -36,12 +36,18 @@
 // advertisement (tools/resources/prompts) is derived by the SDK from the
 // mounted method set.
 //
-// The demo covers two MCP capability shapes:
+// The demo covers three MCP capability shapes:
 //   - echo tool (tools/call): the SDK unmarshals arguments into EchoRequest and
 //     derives input/output schemas from the wire structs; the handler runs the
 //     decode -> endpoint -> encode pipeline and returns structured output.
 //   - greeting resource (resources/read): the decoder maps the resource URI to
 //     a storage key and the encoder packs the payload into resource contents.
+//   - secure_echo tool (tools/call with URL elicitation secondary auth): the
+//     service returns URLAuthRequirement until a verified grant is present in
+//     the call context; control/v1 drives the 2025-11-25 URL mode elicitation
+//     (or -32042 error-retry) flow, the in-memory provider in urlauth.go serves
+//     the /demo/auth page through ExtraRoutes and exchanges a one-time code on
+//     the framework callback route /mcp/auth/callback.
 //
 // Wire types are SDK types at the transport boundary (mirroring the gRPC
 // example's use of pb types); domain types stay SDK-free.
@@ -79,7 +85,15 @@
 //
 // It listens on 127.0.0.1:8082 (insecure) by default and serves MCP at the
 // single Streamable HTTP endpoint /mcp (POST/GET/DELETE), plus the /healthz
-// and /version side routes. See mcpserver_test.go for SDK client call examples.
+// and /version side routes. Scalar Streamable HTTP handler options (stateless,
+// JSON response, idle session timeout, localhost protection opt-out) are set
+// through MCPServingOptions.StreamableHTTP; the example configures only
+// SessionTimeout, keeping the SDK DNS rebinding and cross-origin protections
+// enabled. URL authentication is enabled by default in the options (auto
+// mode), adding the /demo/auth demo login page and the framework callback
+// route /mcp/auth/callback. See mcpserver_test.go for SDK client call examples
+// (including the raw-HTTP protection checks) and urlauth_test.go for the
+// end-to-end secure_echo flow.
 //
 // # Testing
 //

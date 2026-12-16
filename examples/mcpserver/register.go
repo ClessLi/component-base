@@ -13,6 +13,9 @@ const (
 	// echoToolName is the tools/call method name and the registration key.
 	echoToolName = "echo"
 
+	// secureEchoToolName is the URL-authentication protected tool name.
+	secureEchoToolName = "secure_echo"
+
 	// resourceURIPrefix is the demo URI scheme handled by the resource decoder.
 	resourceURIPrefix = "demo://"
 
@@ -34,6 +37,14 @@ func NewMethodRegistrations(txp Factory) []mcpregisterv1.MethodRegistration {
 				Description: "echo the message back to the caller",
 			},
 			txp.Echo(),
+		),
+		mcpregisterv1.NewToolRegistration(
+			secureEchoToolName,
+			&mcp.Tool{
+				Name:        secureEchoToolName,
+				Description: "echo the message after URL elicitation authentication",
+			},
+			txp.SecureEcho(),
 		),
 		mcpregisterv1.NewResourceRegistration(
 			greetingResourceURI,

@@ -6,8 +6,10 @@ package mcpserver
 
 import (
 	"context"
+	"time"
 
 	"github.com/ClessLi/component-base/pkg/errors"
+	mcpcontrolv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/control/v1"
 	genericoptions "github.com/ClessLi/component-base/pkg/generic_server/options"
 	genericserver "github.com/ClessLi/component-base/pkg/generic_server/server"
 )
@@ -26,6 +28,17 @@ func NewOptions() *Options {
 
 	servingOpts := genericoptions.NewMCPServingOptions[Factory, DemoEndpoints, ServiceFactory, StoreFactory]()
 	servingOpts.ServerName = "mcpserver-example"
+	// Scalar Streamable HTTP handler options ride the options chain; the zero
+	// value of the protection fields keeps the SDK DNS rebinding and
+	// cross-origin protections enabled.
+	servingOpts.StreamableHTTP = &genericoptions.MCPStreamableHTTPOptions{
+		SessionTimeout: 30 * time.Minute,
+	}
+	servingOpts.URLAuth = &genericoptions.MCPURLAuthOptions{
+		Mode:          mcpcontrolv1.URLAuthModeAuto,
+		PublicBaseURL: "http://127.0.0.1:8082",
+		WaitTimeout:   30 * time.Second,
+	}
 
 	insecureOpts := genericoptions.NewInsecureServingOptions[ServiceFactory, StoreFactory]()
 	insecureOpts.BindAddress = "127.0.0.1"
@@ -61,6 +74,13 @@ func CreateConfigFromOptions(opts *Options) (*genericserver.MCPServerConfig[Fact
 	cfg := genericserver.NewMCPServerConfig[Factory, DemoEndpoints, ServiceFactory, StoreFactory]()
 	if err := opts.MCPServerRunOptions.ApplyTo(cfg); err != nil {
 		return nil, err
+	}
+	if opts.MCPServingOptions.URLAuth != nil {
+		provider := newDemoURLAuthProvider()
+		// Install the application hooks before ApplyTo so the options layer
+		// only merges scalar values and preserves the callback functions.
+		cfg.URLAuth = provider.config()
+		cfg.ExtraRoutes = append(cfg.ExtraRoutes, provider)
 	}
 	if err := opts.MCPServingOptions.ApplyTo(cfg); err != nil {
 		return nil, err

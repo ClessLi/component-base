@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,12 @@ func TestMCPServer(t *testing.T) {
 	cfg, err := CreateConfigFromOptions(opts)
 	if err != nil {
 		t.Fatalf("CreateConfigFromOptions failed: %+v", err)
+	}
+	if cfg.MCPServing.StreamableHTTPOptions == nil ||
+		cfg.MCPServing.StreamableHTTPOptions.SessionTimeout != 30*time.Minute ||
+		cfg.MCPServing.StreamableHTTPOptions.DisableLocalhostProtection ||
+		cfg.MCPServing.StreamableHTTPOptions.CrossOriginProtection != nil {
+		t.Fatalf("expected example StreamableHTTP options to keep SDK protections enabled, got %+v", cfg.MCPServing.StreamableHTTPOptions)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -48,6 +55,53 @@ func TestMCPServer(t *testing.T) {
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	waitHealthy(t, addr)
+
+	// The example keeps the SDK default Streamable HTTP protections enabled:
+	// DNS rebinding (external Host on a loopback listener), cross-origin Origin
+	// validation, and strict POST Content-Type validation.
+	t.Run("StreamableHTTPProtections", func(t *testing.T) {
+		doPost := func(configure func(*http.Request)) *http.Response {
+			t.Helper()
+			req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/mcp", addr), strings.NewReader("{}"))
+			if err != nil {
+				t.Fatalf("build request failed: %+v", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			if configure != nil {
+				configure(req)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("request failed: %+v", err)
+			}
+			return resp
+		}
+
+		resp := doPost(func(req *http.Request) {
+			req.Host = "evil.example"
+		})
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected DNS rebinding protection to reject the external Host with 403, got %d", resp.StatusCode)
+		}
+
+		resp = doPost(func(req *http.Request) {
+			req.Header.Set("Origin", "https://evil.example")
+		})
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected cross-origin protection to reject the external Origin with 403, got %d", resp.StatusCode)
+		}
+
+		resp = doPost(func(req *http.Request) {
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		})
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnsupportedMediaType {
+			t.Fatalf("expected Content-Type validation to reject parameters with 415, got %d", resp.StatusCode)
+		}
+	})
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "mcpserver-test", Version: "v0.0.0"}, nil)
 	cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{

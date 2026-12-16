@@ -15,6 +15,7 @@ import (
 // contract is identical across the HTTP/gRPC/MCP frameworks.
 type DemoEndpoints interface {
 	Echo() epv1.Endpoint[string, string]
+	SecureEcho() epv1.Endpoint[string, string]
 	Read() epv1.Endpoint[string, []byte]
 }
 
@@ -33,6 +34,12 @@ func NewDemoEndpoints(svc DemoService) DemoEndpoints {
 func (e *demoEndpoints) Echo() epv1.Endpoint[string, string] {
 	return func(ctx context.Context, message string) (string, error) {
 		return e.svc.Echo(ctx, message)
+	}
+}
+
+func (e *demoEndpoints) SecureEcho() epv1.Endpoint[string, string] {
+	return func(ctx context.Context, message string) (string, error) {
+		return e.svc.SecureEcho(ctx, message)
 	}
 }
 

@@ -6,13 +6,16 @@ package mcpserver
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/ClessLi/component-base/pkg/errors"
+	mcpcontrolv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/control/v1"
 )
 
 // DemoService defines the business operations for the demo methods.
 type DemoService interface {
 	Echo(ctx context.Context, message string) (string, error)
+	SecureEcho(ctx context.Context, message string) (string, error)
 	Read(ctx context.Context, key string) ([]byte, error)
 }
 
@@ -55,6 +58,24 @@ func (s *demoService) Echo(ctx context.Context, message string) (string, error) 
 		return "", errors.New("message must not be empty")
 	}
 	return "echo: " + message, nil
+}
+
+// SecureEcho requires a verified URL authentication grant. Business code only
+// returns an URLAuthRequirement and reads the grant from the context; URL
+// delivery, waiting, callbacks and retries are owned by the control-flow
+// middleware.
+func (s *demoService) SecureEcho(ctx context.Context, message string) (string, error) {
+	if message == "" {
+		return "", errors.New("message must not be empty")
+	}
+	grant, ok := mcpcontrolv1.URLAuthGrantFromContext(ctx)
+	if !ok {
+		return "", mcpcontrolv1.NewURLAuthRequirement(
+			"secure:echo",
+			"please authenticate in the browser to use secure_echo",
+		)
+	}
+	return fmt.Sprintf("secure echo: %s (subject: %s)", message, grant.Subject), nil
 }
 
 func (s *demoService) Read(ctx context.Context, key string) ([]byte, error) {

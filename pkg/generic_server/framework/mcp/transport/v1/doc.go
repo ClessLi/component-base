@@ -9,5 +9,8 @@
 //
 // Wire types are SDK types (e.g. the typed tool input/output structs), mirroring
 // the gRPC framework's use of protobuf types at the transport boundary. Domain
-// types stay SDK-free.
+// types stay SDK-free. Tool pipeline errors are offered to the control-flow
+// middleware through control/v1.EncodeToolError before being returned, so the
+// middleware can replace the error frame or recognize a URL authentication
+// requirement without changing this package's handler shapes.
 package v1
