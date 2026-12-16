@@ -5,8 +5,8 @@
 package mcpserver
 
 import (
-	mcpmwv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/middleware/v1"
 	mcpregisterv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/method_register/v1"
+	mcpmwv1 "github.com/ClessLi/component-base/pkg/generic_server/framework/mcp/middleware/v1"
 	genericserver "github.com/ClessLi/component-base/pkg/generic_server/server"
 	logV1 "github.com/ClessLi/component-base/pkg/log/v1"
 )

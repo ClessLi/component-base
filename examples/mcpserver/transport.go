@@ -14,6 +14,7 @@ import (
 // Adaptation point: add one method per tool/resource/prompt when the project grows.
 type Factory interface {
 	Echo() mcp.ToolHandlerFor[EchoRequest, EchoResponse]
+	SecureEcho() mcp.ToolHandlerFor[EchoRequest, EchoResponse]
 	Greeting() mcp.ResourceHandler
 }
 
@@ -35,6 +36,17 @@ func NewFactory(eps DemoEndpoints) Factory {
 func (t *transport) Echo() mcp.ToolHandlerFor[EchoRequest, EchoResponse] {
 	return mcptransportv1.NewToolHandler[EchoRequest, string, string, EchoResponse](
 		t.eps.Echo(),
+		decodeEchoRequest,
+		encodeEchoResponse,
+	)
+}
+
+// SecureEcho adapts the protected echo endpoint to an SDK typed tool handler.
+// Its authentication requirement is reported by the domain endpoint and handled
+// by the framework control-flow middleware.
+func (t *transport) SecureEcho() mcp.ToolHandlerFor[EchoRequest, EchoResponse] {
+	return mcptransportv1.NewToolHandler[EchoRequest, string, string, EchoResponse](
+		t.eps.SecureEcho(),
 		decodeEchoRequest,
 		encodeEchoResponse,
 	)

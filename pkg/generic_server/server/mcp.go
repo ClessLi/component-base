@@ -49,6 +49,16 @@ type MCPServingInfo struct {
 	// outside it, never add new ones. Empty accepts every SDK-supported
 	// version.
 	ProtocolVersions []string
+
+	// StreamableHTTPOptions carries optional SDK Streamable HTTP handler
+	// options. Nil keeps the SDK defaults, which leave the DNS rebinding
+	// (localhost) protection and the cross-origin protection (Origin and
+	// Content-Type checks) enabled. A non-nil value with zero-valued
+	// protection fields keeps those protections enabled as well; callers must
+	// set DisableLocalhostProtection explicitly to opt out. Runtime hooks
+	// (Logger, EventStore, CrossOriginProtection) can be set here in code and
+	// are preserved when MCPServingOptions.ApplyTo merges scalar settings.
+	StreamableHTTPOptions *mcp.StreamableHTTPOptions
 }
 
 // NewMCPServingInfo returns a MCPServingInfo with default values.
@@ -122,6 +132,11 @@ type MCPServerConfig[Txp, Ep, Svc, Store any] struct {
 	// results, in order. Empty keeps the legacy behavior.
 	ResultMetaEnhancers []mcpcontrolv1.ResultMetaEnhancer
 
+	// URLAuth configures URL mode elicitation secondary authentication for
+	// tools/call. Nil disables the feature and keeps the legacy routes,
+	// middleware and lifecycle unchanged.
+	URLAuth *mcpcontrolv1.URLAuthConfig
+
 	// MethodFilters prune declared methods before registration. Empty keeps
 	// every declared method.
 	MethodFilters []mcpregisterv1.MethodFilter
@@ -173,6 +188,29 @@ func (c *MCPServerConfig[Txp, Ep, Svc, Store]) Complete() CompletedMCPServerConf
 	if c.ShutdownTimeout == 0 {
 		c.ShutdownTimeout = 30 * time.Second
 	}
+	if c.URLAuth != nil {
+		if c.URLAuth.Mode == "" {
+			c.URLAuth.Mode = mcpcontrolv1.URLAuthModeAuto
+		}
+		if c.URLAuth.CallbackPath == "" {
+			c.URLAuth.CallbackPath = strings.TrimRight(c.MCPServing.MCPPath, "/") + "/auth/callback"
+		}
+		if c.URLAuth.WaitTimeout == 0 {
+			c.URLAuth.WaitTimeout = mcpcontrolv1.DefaultURLAuthWaitTimeout
+		}
+		if c.URLAuth.PollInterval == 0 {
+			c.URLAuth.PollInterval = mcpcontrolv1.DefaultURLAuthPollInterval
+		}
+		if c.URLAuth.StateTTL == 0 {
+			c.URLAuth.StateTTL = mcpcontrolv1.DefaultURLAuthStateTTL
+		}
+		if c.URLAuth.MaxAttempts == 0 {
+			c.URLAuth.MaxAttempts = mcpcontrolv1.DefaultURLAuthMaxAttempts
+		}
+		if c.URLAuth.MaxPendingPerSession == 0 {
+			c.URLAuth.MaxPendingPerSession = mcpcontrolv1.DefaultURLAuthMaxPendingPerSess
+		}
+	}
 	return CompletedMCPServerConfig[Txp, Ep, Svc, Store]{MCPServerConfig: c}
 }
 
@@ -208,6 +246,11 @@ type GenericMCPServer[Txp, Ep, Svc, Store any] struct {
 
 	// httpTimeouts bounds the HTTP server timeouts.
 	httpTimeouts HTTPTimeouts
+
+	// streamableHTTPOpts configures the SDK Streamable HTTP handler. Nil
+	// keeps the SDK defaults, which leave DNS rebinding protection and
+	// cross-origin protection enabled.
+	streamableHTTPOpts *mcp.StreamableHTTPOptions
 
 	// SecureServingInfo holds configuration of the TLS server.
 	SecureServingInfo *SecureServingInfo
@@ -252,6 +295,10 @@ type GenericMCPServer[Txp, Ep, Svc, Store any] struct {
 
 	// mcpServer is the SDK MCP server, rebuilt for each run cycle.
 	mcpServer *mcp.Server
+
+	// urlauthCoordinator owns URL authentication transactions and callback
+	// routes for the current run cycle. Nil when URLAuth is not configured.
+	urlauthCoordinator *mcpcontrolv1.URLAuthCoordinator
 
 	// insecureServer is the insecure http server.
 	insecureServer *http.Server
@@ -432,6 +479,9 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) cleanupRunState() {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	// Wake URL authentication waiters before closing sessions and stopping
+	// HTTP servers (mirror close()).
+	s.shutdownURLAuthCoordinator()
 	// Close SDK sessions first so standing SSE streams terminate and
 	// http.Server.Shutdown does not block until the timeout (mirror close()).
 	s.closeMCPSessions()
@@ -448,6 +498,7 @@ func buildMCPControlConfig[Txp, Ep, Svc, Store any](c *MCPServerConfig[Txp, Ep, 
 		ToolErrorEncoder:    c.ToolErrorEncoder,
 		ResultMetaEnhancers: c.ResultMetaEnhancers,
 		ProtocolVersions:    c.MCPServing.ProtocolVersions,
+		URLAuth:             c.URLAuth,
 	}
 	if config.Empty() {
 		return nil
@@ -468,6 +519,15 @@ func (c CompletedMCPServerConfig[Txp, Ep, Svc, Store]) NewMCPServer(ctx context.
 	gs := shutdown.New()
 	gs.AddShutdownManager(posixsignal.NewPosixSignalManager())
 
+	// Copy the SDK Streamable HTTP options so later mutations by the caller
+	// do not race with handler construction across run cycles. Nil keeps the
+	// SDK defaults (localhost and cross-origin protections enabled).
+	var streamableHTTPOpts *mcp.StreamableHTTPOptions
+	if c.MCPServing.StreamableHTTPOptions != nil {
+		copied := *c.MCPServing.StreamableHTTPOptions
+		streamableHTTPOpts = &copied
+	}
+
 	s := &GenericMCPServer[Txp, Ep, Svc, Store]{
 		SecureServingInfo:   c.SecureServing,
 		InsecureServingInfo: c.InsecureServing,
@@ -486,6 +546,7 @@ func (c CompletedMCPServerConfig[Txp, Ep, Svc, Store]) NewMCPServer(ctx context.
 		receiveMiddlewares:  c.ReceiveMiddlewares,
 		extraRoutes:         c.ExtraRoutes,
 		httpTimeouts:        c.HTTPTimeouts,
+		streamableHTTPOpts:  streamableHTTPOpts,
 		bizHooks:            bizHooks,
 		gs:                  gs,
 		parentCtx:           ctx,
@@ -646,6 +707,37 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) buildServers() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Close any coordinator left from a previous run cycle before building a
+	// fresh one.
+	if oldCoordinator := s.urlauthCoordinator; oldCoordinator != nil {
+		s.urlauthCoordinator = nil
+		oldCoordinator.Close()
+	}
+
+	var coordinator *mcpcontrolv1.URLAuthCoordinator
+	var callbackPath string
+	if s.controlConfig != nil && s.controlConfig.URLAuth != nil {
+		var err error
+		coordinator, err = mcpcontrolv1.NewURLAuthCoordinator(s.controlConfig.URLAuth)
+		if err != nil {
+			return errors.Wrap(err, "failed to initialize MCP URL auth coordinator")
+		}
+		coordConfig := coordinator.Config()
+		callbackPath = coordConfig.CallbackPath
+		if callbackPath == s.MCPPath {
+			coordinator.Close()
+			return errors.Errorf("MCP URL auth callback path %q must differ from the MCP endpoint path", callbackPath)
+		}
+		if s.httpTimeouts.Write > 0 && coordConfig.WaitTimeout > 0 &&
+			s.httpTimeouts.Write < coordConfig.WaitTimeout &&
+			coordConfig.Mode != mcpcontrolv1.URLAuthModeErrorRetry {
+			coordinator.Close()
+			return errors.Errorf(
+				"MCP URL auth wait timeout %s exceeds HTTP write timeout %s; use error-retry mode or raise the write timeout",
+				coordConfig.WaitTimeout, s.httpTimeouts.Write)
+		}
+	}
+
 	router := gin.New()
 	router.Use(gin.Recovery())
 
@@ -691,7 +783,11 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) buildServers() error {
 	// the final (encoded/enhanced) result, while the control-flow middleware
 	// still wraps the tool handler that reports errors via EncodeToolError.
 	if s.controlConfig != nil {
-		s.mcpServer.AddReceivingMiddleware(mcpcontrolv1.NewReceivingMiddleware(s.controlConfig))
+		var middlewareOpts []mcpcontrolv1.MiddlewareOption
+		if coordinator != nil {
+			middlewareOpts = append(middlewareOpts, mcpcontrolv1.WithURLAuthCoordinator(coordinator))
+		}
+		s.mcpServer.AddReceivingMiddleware(mcpcontrolv1.NewReceivingMiddleware(s.controlConfig, middlewareOpts...))
 	}
 	if len(s.receiveMiddlewares) > 0 {
 		s.mcpServer.AddReceivingMiddleware(s.receiveMiddlewares...)
@@ -701,8 +797,12 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) buildServers() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return s.mcpServer
-	}, nil)
+	}, s.streamableHTTPOpts)
 	router.Any(s.MCPPath, gin.WrapH(handler))
+
+	if coordinator != nil {
+		router.Any(callbackPath, gin.WrapH(coordinator.CallbackHandler()))
+	}
 
 	// Install business side routes after the framework-owned routes. The MCP
 	// entry keeps its fixed path prefix; duplicate paths remain a business
@@ -712,10 +812,14 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) buildServers() error {
 			continue
 		}
 		if err := route.Register(router); err != nil {
+			if coordinator != nil {
+				coordinator.Close()
+			}
 			return errors.Wrap(err, "failed to register extra route")
 		}
 	}
 
+	s.urlauthCoordinator = coordinator
 	s.Router = router
 	return nil
 }
@@ -875,6 +979,10 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) transitionToStopped(reason strin
 func (s *GenericMCPServer[Txp, Ep, Svc, Store]) close() error {
 	logV1.Info("Shutting down MCP server")
 
+	// Stop URL authentication transactions first so waiting tools/call
+	// handlers wake and release their SSE streams.
+	s.shutdownURLAuthCoordinator()
+
 	// Close MCP sessions first so that long-lived SSE streams terminate and
 	// http.Server.Shutdown does not block on them until the timeout.
 	s.closeMCPSessions()
@@ -906,6 +1014,7 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) close() error {
 func (s *GenericMCPServer[Txp, Ep, Svc, Store]) closeMCPSessions() {
 	s.mu.Lock()
 	server := s.mcpServer
+	coordinator := s.urlauthCoordinator
 	s.mu.Unlock()
 
 	if server == nil {
@@ -913,9 +1022,25 @@ func (s *GenericMCPServer[Txp, Ep, Svc, Store]) closeMCPSessions() {
 	}
 
 	for session := range server.Sessions() {
+		if coordinator != nil {
+			coordinator.CloseSession(session.ID())
+		}
 		if err := session.Close(); err != nil {
 			logV1.Warnf("Failed to close MCP session `%s`: %+v", session.ID(), err)
 		}
+	}
+}
+
+// shutdownURLAuthCoordinator stops the current URL authentication coordinator,
+// waking any waiting tools/call handlers before sessions and HTTP servers are
+// torn down. Safe to call multiple times or when URLAuth is not configured.
+func (s *GenericMCPServer[Txp, Ep, Svc, Store]) shutdownURLAuthCoordinator() {
+	s.mu.Lock()
+	coordinator := s.urlauthCoordinator
+	s.urlauthCoordinator = nil
+	s.mu.Unlock()
+	if coordinator != nil {
+		coordinator.Close()
 	}
 }
 
